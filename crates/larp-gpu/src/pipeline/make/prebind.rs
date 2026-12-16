@@ -15,13 +15,24 @@ use super::{HostPipeline, Pending, startup_active};
 
 const SLOW: Duration = Duration::from_millis(1);
 
+/// Enabled by default in Opex v3.0 (opt-out with `LARP_PSO_PREBIND=0`) so newly
+/// compiled startup and in-world graphics/mesh pipelines are finalized by the
+/// driver on the background worker thread before their first gameplay draw
+/// (Clancy 1.9.2 / bandaid).
 pub(super) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_PSO_PREBIND").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        !std::env::var_os("LARP_PSO_PREBIND")
+            .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false"))
+    })
 }
 
-fn eligible(pending: &Pending) -> bool {
-    startup_active() && pending.asked.load(Ordering::Relaxed) == u64::MAX
+fn eligible(pending: &Pending, compute: bool) -> bool {
+    if startup_active() {
+        pending.asked.load(Ordering::Relaxed) == u64::MAX
+    } else {
+        !compute
+    }
 }
 
 // Drop the list before its allocator. Only successfully closed lists go
@@ -63,7 +74,7 @@ fn exercise(
         }
     };
     // A request may have arrived during setup. Close even an empty list.
-    if eligible(pending) {
+    if eligible(pending, p.compute) {
         let start = Instant::now();
         // SAFETY: an open direct list and a live PSO of its device.
         unsafe { scratch.list.SetPipelineState(&p.pso) };
@@ -128,12 +139,12 @@ struct Pool {
 static POOL: LazyLock<Mutex<Pool>> = LazyLock::new(Mutex::default);
 
 pub(super) fn record(pending: &Pending, p: &mut HostPipeline) {
-    if !eligible(pending) {
+    if !eligible(pending, p.compute) {
         return;
     }
     let idle = {
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-        if pool.ended || pool.totals.failed != 0 {
+        if pool.totals.failed != 0 {
             return;
         }
         pool.active += 1;
@@ -152,15 +163,22 @@ pub(super) fn record(pending: &Pending, p: &mut HostPipeline) {
         Err(error) => (None, Some(error)),
     };
     let success = error.is_none();
-    let summary = {
+    let mut dropped = None;
+    {
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
         pool.totals.add(elapsed, success, worker_time);
         pool.active -= 1;
-        if !pool.ended && let Some(scratch) = scratch {
-            pool.idle.push(scratch);
+        // Post-startup: keep at most 2 warm scratch pairs for in-world mesh/graphics PSOs.
+        let cap = if pool.ended { 2 } else { usize::MAX };
+        if let Some(scratch) = scratch {
+            if pool.idle.len() < cap {
+                pool.idle.push(scratch);
+            } else {
+                dropped = Some(scratch);
+            }
         }
-        (pool.ended && pool.active == 0).then_some(pool.totals)
-    };
+    }
+    drop(dropped);
     if let Some(error) = error {
         tracing::warn!(error = ?error, key = %pending.key(), "PSO prebind: disabling after failure");
     }
@@ -181,25 +199,21 @@ pub(super) fn record(pending: &Pending, p: &mut HostPipeline) {
             );
         }
     }
-    if let Some(totals) = summary {
-        totals.log();
-    }
 }
 
-/// Drop idle objects outside both locks, including those of sleeping steady
-/// workers. An overlapping last worker discards its own pair and reports
-/// the final totals without holding up the transition out of startup.
+/// Log startup prebind totals and trim excess idle pairs down to 2 warm pairs
+/// for in-world newly compiled graphics/mesh pipelines.
 pub(super) fn finish() {
     if !enabled() {
         return;
     }
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     pool.ended = true;
-    let idle = std::mem::take(&mut pool.idle);
-    let summary = (pool.active == 0).then_some(pool.totals);
+    let excess = if pool.idle.len() > 2 { pool.idle.split_off(2) } else { Vec::new() };
+    let totals = pool.totals;
     drop(pool);
-    drop(idle);
-    if let Some(totals) = summary {
+    drop(excess);
+    if totals.attempts > 0 {
         totals.log();
     }
 }

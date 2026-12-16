@@ -416,16 +416,133 @@ pub(crate) fn append_bracket(
     there: &mut Vec<Texture>,
     back: &mut Vec<Texture>,
 ) {
-    #[cfg(feature = "diagnostics")]
     let start = there.len();
+    let back_start = back.len();
     for (sub, layout) in texture.layouts() {
         if let Some([to, from]) = bracket_range(texture.texture.as_raw(), sub, layout, access) {
             there.push(to);
             back.push(from);
         }
     }
+    if there.len() - start > 1 {
+        let shape = texture.shape();
+        coalesce_texture_barriers_tail(shape, there, start);
+        coalesce_texture_barriers_tail(shape, back, back_start);
+    }
     #[cfg(feature = "diagnostics")]
     stats::add(stats::BRACKETS, (there.len() - start) as u64);
+}
+
+/// Coalesces single-subresource bracket barriers in `barriers[start..]` of
+/// `shape = [mips, slices, planes]` into `[WHOLE]` or minimal maximal 3D boxes
+/// (adapted from MiniXS v2.3 Moonshot v6).
+fn coalesce_texture_barriers_tail(shape: [u32; 3], barriers: &mut Vec<Texture>, start: usize) {
+    let slice = &barriers[start..];
+    if slice.len() <= 1 {
+        return;
+    }
+    let [mips, slices, planes] = shape;
+    let Some(total) = (mips as usize)
+        .checked_mul(slices as usize)
+        .and_then(|n| n.checked_mul(planes as usize))
+    else {
+        return;
+    };
+    if total <= 1 || slice.iter().any(|b| b.sub[1] != 0 || b.sub[0] as usize >= total) {
+        return;
+    }
+    let mut specs: Vec<Texture> = Vec::new();
+    let mut cells: Vec<Option<u16>> = vec![None; total];
+    for &b in slice {
+        let idx = b.sub[0] as usize;
+        if cells[idx].is_some() {
+            return;
+        }
+        let spec_idx = match specs.iter().position(|s| {
+            s.sync == b.sync
+                && s.access == b.access
+                && s.layout == b.layout
+                && s.resource == b.resource
+                && s.flags == b.flags
+        }) {
+            Some(i) => i,
+            None => {
+                if specs.len() >= u16::MAX as usize {
+                    return;
+                }
+                specs.push(b);
+                specs.len() - 1
+            }
+        };
+        cells[idx] = Some(spec_idx as u16);
+    }
+    if specs.len() == 1 && cells.iter().all(|c| *c == Some(0)) {
+        barriers.truncate(start);
+        barriers.push(Texture { sub: WHOLE, ..specs[0] });
+        return;
+    }
+    let m_len = mips as usize;
+    let s_len = slices as usize;
+    let p_len = planes as usize;
+    let mut visited = vec![false; total];
+    let mut out = Vec::with_capacity(specs.len());
+    for p in 0..p_len {
+        for s in 0..s_len {
+            let row_base = (p * s_len + s) * m_len;
+            for m in 0..m_len {
+                let idx = row_base + m;
+                if visited[idx] {
+                    continue;
+                }
+                let Some(spec_idx) = cells[idx] else { continue };
+                let mut m_end = m + 1;
+                while m_end < m_len && !visited[row_base + m_end] && cells[row_base + m_end] == Some(spec_idx) {
+                    m_end += 1;
+                }
+                let mut s_end = s + 1;
+                'slices: while s_end < s_len {
+                    let s_row = (p * s_len + s_end) * m_len;
+                    for mm in m..m_end {
+                        if visited[s_row + mm] || cells[s_row + mm] != Some(spec_idx) {
+                            break 'slices;
+                        }
+                    }
+                    s_end += 1;
+                }
+                let mut p_end = p + 1;
+                'planes: while p_end < p_len {
+                    for ss in s..s_end {
+                        let p_row = (p_end * s_len + ss) * m_len;
+                        for mm in m..m_end {
+                            if visited[p_row + mm] || cells[p_row + mm] != Some(spec_idx) {
+                                break 'planes;
+                            }
+                        }
+                    }
+                    p_end += 1;
+                }
+                for pp in p..p_end {
+                    for ss in s..s_end {
+                        let base = (pp * s_len + ss) * m_len;
+                        visited[base + m..base + m_end].fill(true);
+                    }
+                }
+                let dm = m_end - m;
+                let ds = s_end - s;
+                let dp = p_end - p;
+                let sub = if dm == 1 && ds == 1 && dp == 1 {
+                    [idx as u32, 0, 0, 0, 0, 0]
+                } else {
+                    [m as u32, dm as u32, s as u32, ds as u32, p as u32, dp as u32]
+                };
+                out.push(Texture { sub, ..specs[spec_idx as usize] });
+            }
+        }
+    }
+    if out.len() < slice.len() {
+        barriers.truncate(start);
+        barriers.extend(out);
+    }
 }
 
 fn bracket_range(resource: *mut core::ffi::c_void, sub: [u32; 6], layout: u32, access: u32) -> Option<[Texture; 2]> {
@@ -764,6 +881,11 @@ pub(crate) struct Read {
     /// Texture entries whose texture has no host texture (the host refused
     /// it): not passed.
     refused: u32,
+    /// Small 4-slot ring cache of recent textures in this call so alternating
+    /// subresource/mip barriers skip repeated `host_side`, `copies` linear
+    /// search, and `depth_and_unordered` lookups (MiniXS v2.3 Moonshot v6).
+    recent_tex: [Option<(usize, usize, *mut core::ffi::c_void, bool, Option<std::sync::Arc<crate::resource::Twin>>)>; 4],
+    recent_cursor: usize,
     /// Diagnostics: resource and index in `textures` for whole-texture
     /// barriers, in recording order, and resources named by a range.
     #[cfg(feature = "diagnostics")]
@@ -791,6 +913,8 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.twins.clear();
     read.twin_waits.clear();
     read.refused = 0;
+    read.recent_tex = [const { None }; 4];
+    read.recent_cursor = 0;
     #[cfg(feature = "diagnostics")]
     {
         read.told.clear();
@@ -1138,7 +1262,30 @@ impl Read {
     /// says to the list and to the texture's twin.
     fn texture(&mut self, r: &TextureRecord) {
         use windows::core::Interface;
-        let resource = r.resource as crate::object::This;
+        let key = r.resource;
+        if let Some((_, at, raw, depth_unordered, twin)) = self
+            .recent_tex
+            .iter()
+            .flatten()
+            .find(|(cached, ..)| *cached == key)
+            .cloned()
+        {
+            if let Some(twin) = twin {
+                let [from, to] = r.layout;
+                let (emit_global, copy) = twin_barrier_actions(from, to, r.flags);
+                if emit_global && scoped_barriers() && pure_twin_wait(r) {
+                    self.twin_waits.push(twin.clone());
+                } else if emit_global {
+                    self.take(Global { sync: r.sync, access: r.access });
+                }
+                if let Some(into_twin) = copy {
+                    self.twins.push((into_twin, at, twin, r.sub));
+                }
+            }
+            self.push_texture(at, raw, r, depth_unordered);
+            return;
+        }
+        let resource = key as crate::object::This;
         let Some((copy, twin)) = (!resource.is_null()).then(|| crate::resource::host_side(resource)).flatten() else {
             self.refused += 1;
             return;
@@ -1149,7 +1296,7 @@ impl Read {
             return;
         }
         let depth_unordered = crate::resource::depth_and_unordered(resource);
-        let resource = copy.texture.as_raw();
+        let raw = copy.texture.as_raw();
         let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, &copy)) {
             Some(at) => at,
             None => {
@@ -1157,6 +1304,9 @@ impl Read {
                 self.copies.len() - 1
             }
         };
+        let slot = self.recent_cursor & 3;
+        self.recent_tex[slot] = Some((key, at, raw, depth_unordered, twin.clone()));
+        self.recent_cursor = self.recent_cursor.wrapping_add(1);
         if let Some(twin) = twin {
             let [from, to] = r.layout;
             let (emit_global, copy) = twin_barrier_actions(from, to, r.flags);
@@ -1172,7 +1322,7 @@ impl Read {
                 self.twins.push((into_twin, at, twin, r.sub));
             }
         }
-        self.push_texture(at, resource, r, depth_unordered);
+        self.push_texture(at, raw, r, depth_unordered);
     }
 
     fn push_texture(&mut self, at: usize, resource: *mut core::ffi::c_void, r: &TextureRecord, depth_unordered: bool) {

@@ -613,9 +613,9 @@ impl Pending {
             asked
         };
         if keep {
-            // No queue lock here. Only startup workers may exercise a retained
-            // PSO while it is private, before publishing it to draw/dispatch.
-            if prebind_on_worker && (compute || keep_preload) && let Some(p) = made.as_mut() {
+            // No queue lock here. Prebind private PSO on the worker thread
+            // before publishing to draw/dispatch (startup + in-world graphics/mesh PSOs).
+            if prebind_on_worker && let Some(p) = made.as_mut() {
                 prebind::record(self, p);
             }
             let kept = if compute {
