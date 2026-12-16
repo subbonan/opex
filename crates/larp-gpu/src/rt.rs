@@ -282,10 +282,16 @@ fn make_ready() -> Option<Ready> {
         tracing::info!(mb = size >> 20, "host ray tracing: on, the triangles' positions are copied into a pool");
     }
     let dwords = COUNTS_DWORDS;
-    let (counts, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, u64::from(dwords) * 4)?;
+    #[cfg(feature = "diagnostics")]
+    let (counts, counts_data) = {
+        let (counts, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, u64::from(dwords) * 4)?;
+        // SAFETY: the mapping of a buffer of that many bytes.
+        unsafe { std::ptr::write_bytes(data, 0, dwords as usize * 4) };
+        (counts, data as usize)
+    };
+    #[cfg(not(feature = "diagnostics"))]
+    let counts = buffer(u64::from(dwords) * 4, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing counts")?;
     crate::host::name(&counts, || "host ray tracing counts".into());
-    // SAFETY: the mapping of a buffer of that many bytes.
-    unsafe { std::ptr::write_bytes(data, 0, dwords as usize * 4) };
     let empty = make_empty(host, &device)?;
     // SAFETY: live buffers owned by `Ready` for the process lifetime.
     let empty_gpu = unsafe { empty.GetGPUVirtualAddress() };
@@ -300,7 +306,7 @@ fn make_ready() -> Option<Ready> {
         counts,
         counts_gpu,
         #[cfg(feature = "diagnostics")]
-        counts_data: data as usize,
+        counts_data,
         copies,
     })
 }
