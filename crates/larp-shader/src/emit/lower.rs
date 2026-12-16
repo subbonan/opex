@@ -11500,9 +11500,24 @@ impl<'a> Lower<'a> {
         };
         let slot = self.s.m.select(c, in_heap, heap_view, clean);
         // (The shift drops the flag: offsets are below 2^32 bytes.)
-        let four = self.s.m.i32(4);
-        let offset = self.s.m.bin(c, Bin::Shl, entry, four);
+        // Include 4/8/12-byte offset steps from BYTES_PLACE (#6846): zero for 16-byte aligned CBVs.
+        let offset = self.heap_bytes(entry);
         (in_heap, slot, offset)
+    }
+
+    /// Where the bytes of a [`super::shader::BYTES_IN_HEAP`] word `entry`
+    /// begin in the heap view, in the current block: its 16-byte units and
+    /// the steps of 4 bytes of [`super::shader::BYTES_PLACE`] (#6846).
+    fn heap_bytes(&mut self, entry: V) -> V {
+        const PLACE_AT: u32 = super::shader::BYTES_PLACE.trailing_zeros() - 2;
+        let c = self.cur;
+        let four = self.s.m.i32(4);
+        let units = self.s.m.bin(c, Bin::Shl, entry, four);
+        let at = self.s.m.i32(PLACE_AT);
+        let high = self.s.m.bin(c, Bin::LShr, entry, at);
+        let mask = self.s.m.i32(super::shader::BYTES_PLACE >> PLACE_AT);
+        let place = self.s.m.bin(c, Bin::And, high, mask);
+        self.s.m.bin(c, Bin::Or, units, place)
     }
 
     /// Whether a descriptor `src` picks from is loaded through a root

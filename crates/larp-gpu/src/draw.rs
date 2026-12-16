@@ -9559,7 +9559,7 @@ impl State {
                     Some(crate::descriptor::DecodedRecord::Staged(record)) => Some(record),
                     _ => None,
                 };
-                let entry = match bytes_word_from_record(list, host, &mut self.fed_held, staged) {
+                let entry = match bytes_word_from_record(list, host, &mut self.fed_held, staged, entry_kind(e)) {
                     Some(word) => {
                         built.bytes.push(k);
                         // A rebuilt bytes entry may have a different 32-byte
@@ -9758,7 +9758,7 @@ impl State {
     ) {
         use crate::tablefill::{self, N};
         let found = if was_bytes {
-            bytes_word(list, host, handle)
+            bytes_word(list, host, handle, entry_kind(old))
         } else {
             let decoded = title.and_then(|_| crate::descriptor::record_from_words(crate::descriptor::record_words(handle)));
             self.list_entry(list, title, host, heap_key, staged_here, entry_kind(old), false, None, decoded)
@@ -11311,9 +11311,14 @@ fn entry_kind(entry: u32) -> ResourceType {
 /// heap view does not show on 16 bytes (or with no heap view): that entry
 /// is a view like any other.
 #[cfg(feature = "diagnostics")]
-fn bytes_word(list: &HostList, host: &crate::descriptor::host::HostHeap, handle: u64) -> Option<u32> {
+fn bytes_word(
+    list: &HostList,
+    host: &crate::descriptor::host::HostHeap,
+    handle: u64,
+    kind: ResourceType,
+) -> Option<u32> {
     let r = crate::descriptor::staged_record(handle)?;
-    bytes_word_from_record(list, host, &mut (0, 0), Some(&r))
+    bytes_word_from_record(list, host, &mut (0, 0), Some(&r), kind)
 }
 
 fn bytes_word_from_record(
@@ -11321,13 +11326,15 @@ fn bytes_word_from_record(
     host: &crate::descriptor::host::HostHeap,
     fed_held: &mut (u64, usize),
     record: Option<&crate::descriptor::Record>,
+    kind: ResourceType,
 ) -> Option<u32> {
     let r = record?;
     let (at, len) = crate::descriptor::stage::carried_bytes(r)?;
-    let units = host.heap_view(at, len)?;
+    // Translated shaders read 4/8/12-byte BYTES_PLACE offsets at raw SRVs (#6846/#6847).
+    let named = if kind == ResourceType::Srv { host.heap_bytes(at, len)? } else { host.heap_view(at, len)? };
     let copy = crate::heapfeed::copy_holding(at, u64::from(len))?;
     hold_fed_once(fed_held, list, copy, at, u64::from(len), Who::TableSrv);
-    Some(larp_shader::emit::BYTES_IN_HEAP | units)
+    Some(larp_shader::emit::BYTES_IN_HEAP | named)
 }
 
 /// A list's entry (its index and class) with what a walk found: what its
