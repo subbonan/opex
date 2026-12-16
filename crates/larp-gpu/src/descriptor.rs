@@ -350,6 +350,42 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
     }
 }
 
+/// Gives back batches of dynamic slots across host heaps while holding the
+/// heap registry read lock once for the whole batch (adapted from MiniXS Moonshot v6).
+pub(crate) fn release_dynamic_batch(ranges: &[(usize, u32, u32)]) {
+    if ranges.is_empty() {
+        return;
+    }
+    if ranges.len() == 1 {
+        let (heap, first, n) = ranges[0];
+        release_dynamic(heap, first, n);
+        return;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut last: Option<(usize, *const host::HostHeap)> = None;
+    for &(heap, first, n) in ranges {
+        let host_ptr = match last {
+            Some((cached, ptr)) if cached == heap => ptr,
+            _ => {
+                let ptr = if heaps.iter().any(|&(_, _, h)| h == heap)
+                    // SAFETY: registered heaps are live while `heaps` read lock is held.
+                    && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+                {
+                    std::ptr::from_ref(host.as_ref())
+                } else {
+                    std::ptr::null()
+                };
+                last = Some((heap, ptr));
+                ptr
+            }
+        };
+        if !host_ptr.is_null() {
+            // SAFETY: non-null `host_ptr` points into a `Heap::host` OnceLock kept alive by `heaps`.
+            unsafe { &*host_ptr }.release(first, n);
+        }
+    }
+}
+
 impl Drop for Heap {
     fn drop(&mut self) {
         let at = std::ptr::from_ref::<Heap>(self) as usize;

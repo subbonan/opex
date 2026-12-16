@@ -2455,6 +2455,10 @@ struct Store {
     looked: Option<u64>,
     /// The kept-side ceiling at that look (zero without a budget).
     limit: u64,
+    /// Whether the higher automatic ceiling (>512 MiB on 16+ GB VRAM & 30+ GiB RAM) is active.
+    high_tier: bool,
+    /// Last system memory reading sampled off-lock (250 ms throttled).
+    headroom: Option<MemoryHeadroom>,
 }
 
 #[test]
@@ -2576,13 +2580,20 @@ impl Store {
         self.looked = Some(frame);
         let finished = crate::host::finished();
         self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
+        if let Some(sample) = sample_headroom() {
+            self.headroom = sample;
+            if self.high_tier && !allows_high_tier(sample, true) {
+                self.high_tier = false;
+            }
+        }
         let Some(f) = crate::cardmem::figures() else {
             premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
-            self.limit = 0;
+            self.limit = kept_cap().unwrap_or(0);
+            self.high_tier = false;
             self.trim_to_limit(frame);
             return;
         };
-        self.limit = kept_limit(f.target(), kept_cap());
+        (self.limit, self.high_tier) = kept_limit_with_headroom(f.target(), self.headroom, self.high_tier, kept_cap());
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
@@ -2647,9 +2658,100 @@ impl Store {
     }
 }
 
+const MIN_HIGH_TIER_RAM: u64 = 30 << 30;
+
+#[derive(Clone, Copy)]
+struct MemoryHeadroom {
+    total_ram: u64,
+    avail_ram: u64,
+    commit_headroom: Option<u64>,
+}
+
+#[cfg(windows)]
+fn sample_headroom() -> Option<Option<MemoryHeadroom>> {
+    use std::sync::atomic::AtomicBool;
+    use std::time::Instant;
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+    const INTERVAL_MS: u64 = 250;
+    static BELOW_MIN_RAM: AtomicBool = AtomicBool::new(false);
+    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    static NEXT_SAMPLE_MS: AtomicU64 = AtomicU64::new(0);
+
+    if kept_cap().is_some() || BELOW_MIN_RAM.load(Relaxed) {
+        return None;
+    }
+    let now_ms = EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64;
+    let due = NEXT_SAMPLE_MS.load(Relaxed);
+    if now_ms < due || NEXT_SAMPLE_MS.compare_exchange(due, now_ms + INTERVAL_MS, Relaxed, Relaxed).is_err() {
+        return None;
+    }
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 {
+        return Some(None);
+    }
+    if m.ullTotalPhys < MIN_HIGH_TIER_RAM {
+        BELOW_MIN_RAM.store(true, Relaxed);
+        return Some(None);
+    }
+    Some(Some(MemoryHeadroom {
+        total_ram: m.ullTotalPhys,
+        avail_ram: m.ullAvailPhys,
+        commit_headroom: Some(m.ullAvailPageFile),
+    }))
+}
+
+#[cfg(not(windows))]
+fn sample_headroom() -> Option<Option<MemoryHeadroom>> {
+    None
+}
+
+fn allows_high_tier(headroom: Option<MemoryHeadroom>, prev_high_tier: bool) -> bool {
+    const ENTER_AVAIL: u64 = 8 << 30;
+    const STAY_AVAIL: u64 = 6 << 30;
+    const ENTER_COMMIT: u64 = 512 << 20;
+    const STAY_COMMIT: u64 = 256 << 20;
+
+    let (min_avail, min_commit) = if prev_high_tier {
+        (STAY_AVAIL, STAY_COMMIT)
+    } else {
+        (ENTER_AVAIL, ENTER_COMMIT)
+    };
+    headroom.is_some_and(|m| {
+        m.total_ram >= MIN_HIGH_TIER_RAM
+            && m.avail_ram >= min_avail
+            && m.commit_headroom.is_some_and(|h| h >= min_commit)
+    })
+}
+
+/// Dynamic kept-mip ceiling scaled with VRAM budget and host RAM/commit headroom (#100).
+/// Unlocks up to 10% of target VRAM (capped at 2048 MiB) on 16+ GB VRAM & 30+ GiB RAM systems
+/// with hysteresis while preserving explicit `LARP_KEPT_MIPS_MB` overrides and card budget eviction.
+fn kept_limit_with_headroom(
+    target: u64,
+    headroom: Option<MemoryHeadroom>,
+    prev_high_tier: bool,
+    cap: Option<u64>,
+) -> (u64, bool) {
+    const SMALL_TARGET: u64 = 12 << 30;
+    const SMALL_CEILING: u64 = 512 << 20;
+    const MAX_CEILING: u64 = 2048 << 20;
+
+    if let Some(cap) = cap {
+        return (cap, false);
+    }
+    if target <= SMALL_TARGET || !allows_high_tier(headroom, prev_high_tier) {
+        return ((target / 24).clamp(128 << 20, SMALL_CEILING), false);
+    }
+    let ramp = SMALL_CEILING + (target - SMALL_TARGET) / 3;
+    (ramp.min(target / 10).min(MAX_CEILING), true)
+}
+
 /// An explicit launch limit takes precedence over the target-based ceiling.
+#[cfg_attr(not(test), allow(dead_code))]
 fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
-    cap.unwrap_or_else(|| (target / 24).clamp(128 << 20, 512 << 20))
+    kept_limit_with_headroom(target, None, false, cap).0
 }
 
 /// `LARP_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.

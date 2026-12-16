@@ -2076,9 +2076,7 @@ static UPLOAD_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 impl Drop for State {
     fn drop(&mut self) {
-        for &(heap, first, n) in &self.dynamic {
-            crate::descriptor::release_dynamic(heap, first, n);
-        }
+        crate::descriptor::release_dynamic_batch(&self.dynamic);
     }
 }
 
@@ -2102,9 +2100,8 @@ impl State {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("descriptor tables: a list ran again after they were given back"));
         }
-        for (heap, first, n) in self.dynamic.drain(..) {
-            crate::descriptor::release_dynamic(heap, first, n);
-        }
+        crate::descriptor::release_dynamic_batch(&self.dynamic);
+        self.dynamic.clear();
         self.held.clear();
         self.root_uav_slots.clear();
         // The lists name the slots given back: built again at their next
@@ -4331,9 +4328,7 @@ impl State {
             bundle_scratch,
             promoted_stage_cache,
         } = self;
-        for &(heap, first, n) in dynamic.iter() {
-            crate::descriptor::release_dynamic(heap, first, n);
-        }
+        crate::descriptor::release_dynamic_batch(dynamic);
         *pipeline = 0;
         *heaps = [0; 2];
         graphics.reuse();
@@ -10412,9 +10407,8 @@ impl State {
         self.singles = singles;
         self.bundle_slots = bundle_slots;
         self.held.truncate(held);
-        for (heap, first, n) in self.dynamic.drain(dynamic..) {
-            crate::descriptor::release_dynamic(heap, first, n);
-        }
+        crate::descriptor::release_dynamic_batch(&self.dynamic[dynamic..]);
+        self.dynamic.truncate(dynamic);
     }
 
     /// A single dynamic slot of the view heap `heap_key`
