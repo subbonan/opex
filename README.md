@@ -54,15 +54,31 @@
 
 ---
 
+## Hardware Benchmarks (RTX 4070 Ti SUPER 16 GB)
+
+Measured on **Windows 11 x64**, **NVIDIA GeForce RTX 4070 Ti SUPER 16 GB**, **2560×1440 native** (`LARP_UPSCALER=off`, `LARP_FRAME_GENERATION=off`, `LARP_REFLEX=off`, `LARP_FRAME_RATE=60`), warmed pipeline cache (`4,378` blobs reused, `0` shader cache misses, `4,378` background PSO prebinds, `0` errors):
+
+| Window | Opex v2.5 (`noloom`) | Opex v2.6b | **Opex v3.0 (`FP16=1`, default)** | Opex v3.0 (`FP16=0`) |
+| --- | ---: | ---: | ---: | ---: |
+| `0–10s` (scene entry) | 45.5 FPS (`p50 18.2 ms`) | ~52.5 FPS (`p50 17.6 ms`) | **~59.5 FPS (`p50 16.7 ms`, `p95 18.4 ms`)** | ~33.4 FPS (`p50 19.6 ms`) |
+| `20–30s` | 54.6 FPS (`p50 17.6 ms`) | ~56.7 FPS (`p50 17.0 ms`) | **~59.0 FPS (`p50 16.7 ms`, `p95 20.0 ms`)** | ~52.5 FPS (`p50 16.7 ms`) |
+| `30–38s` | 51.8 FPS (`p50 17.9 ms`) | ~54.1 FPS (`p50 18.0 ms`) | **~60.1 FPS (`p50 16.7 ms`, `max 33.1 ms`, 0 hitches)** | ~58.0 FPS (`p50 16.7 ms`) |
+| **`10–38s` (warmed)** | **52.3 FPS** (`p50 18.3 ms`) | **~54.0 FPS** (`p50 18.0 ms`) | **~56.5 FPS (`p50 17.0 ms`, `p95 21.8 ms`)** | ~49.5 FPS (`p50 16.7 ms`) |
+| **`Stationary`** | **53.8 FPS** (`p50 18.3 ms`, **97.7% GPU**) | **~52.9 FPS** (`p50 18.5 ms`, **95.7% GPU**) | **~59.8 FPS — 60 FPS lock (`p50 16.7 ms`, `max 29.2 ms`, 89.9% GPU)** | ~59.7 FPS (`p50 16.7 ms`, `max 35.0 ms`) |
+
+- **60 FPS cap reached with ~10% GPU headroom:** steady 5-second windows log **`60.0 fps` (`16.3–17.2 ms`, p99 `17.0 ms`, `0.1 ms` frame-to-frame jitter)** at `5,161` draws/frame while GPU utilization drops from `97.7%` (`v2.5`) to **`89.9%` (`v3.0`)**.
+- **VRAM stability:** peak `11.8 GiB` safely inside the `14,815 MiB` target ceiling / `15,293 MiB` budget with `0` refused allocations and `95` active replacement shaders (`0 refused`).
+
+---
+
 ## Key Runtime Switches
 
 All standard `LARP_*` environment variables remain supported (`docs/environment-variables.md`):
 
 ```powershell
-# Opex v3.0 native FP16 lowering (ON by default on capable NVIDIA RTX)
-# $env:LARP_FP16_FULL = '1'          # Set to '0' to disable / A-B benchmark
-
-# Optional overrides (all tuned automatically by default)
+# Opex v3.0 defaults (all enabled automatically)
+# $env:LARP_FP16_FULL = '1'          # Native SM 6.2 FP16 lowering on capable RTX ('0' disables)
+# $env:LARP_PSO_PREBIND = '1'        # Background worker PSO prebind for startup & in-world PSOs ('0' disables)
 # $env:LARP_KEPT_MIPS_MB = '1536'    # Explicit kept-mip cache ceiling in MiB (auto up to 2048 MiB on 16+ GB VRAM / 30+ GiB RAM)
 # $env:LARP_INFLATE = 'zlib'         # Fallback from libdeflate 1.27 to zlib-rs
 # $env:LARP_SUBMIT_AHEAD = '0'       # Disable submit-ahead worker
@@ -81,10 +97,10 @@ cargo build --release -p larp
 `[profile.release]` uses **whole-program Fat LTO (`lto = "fat"`, `codegen-units = 1`)** automatically.
 
 Outputs:
-- `target\release\larp.exe`
+- `target\release\vodka.exe` (packaged as `bin\larp.exe` in Opex releases)
 - `target\shader-replace\*.dxil` (plus `.cbvs`/`.srvs`/`.tsrvs`/`.tuavs` sidecars)
 
-Copy `target\release\larp.exe` and `target\shader-replace\` into your existing `Larp\bin\` folder (alongside `D3D12\`, `dlss\`, and `fsr\`). On NVIDIA GPUs, raise the driver shader heap once from an Administrator PowerShell:
+Copy the release executable (as `larp.exe`) and `target\shader-replace\` into your existing `bin\` folder (alongside `D3D12\`, `dlss\`, and `fsr\`). On NVIDIA GPUs, raise the driver shader heap once from an Administrator PowerShell:
 
 ```powershell
 .\bin\larp.exe nv-profile --mb 2048
@@ -97,7 +113,7 @@ Copy `target\release\larp.exe` and `target\shader-replace\` into your existing `
 Opex v3.0 is built on the open-source community (`GPL-3.0-or-later`):
 - **[`skuza-oss/vodka`](https://github.com/skuza-oss/vodka)** (`v0.7.6` base architecture, `VSH5` promoted bindings, CPU Waves 3–8, `#1896` driving fix, `larp-deflate`, Reflex 2 / DLSS 5).
 - **[LarpCity (`larp`)](https://git.larpcity.xyz/larpcity/larp)** and its contributors (including `vezlin1` for `#5513`/`#5514`/`#5516`/`#5518`, `ExzoTikStyle` for `#100`, and upstream PR authors).
-- **[`Androtim/MiniXS` (`MiniVI`)](https://git.gtahub.st/github/Androtim--MiniVI)** (`v2.3` Moonshot v6 `release_dynamic_batch` & VRAM research).
-- **[`RicerBoy/DropItLikeItsHot`](https://github.com/RicerBoy/DropItLikeItsHot)** (`submit-ahead`, `GPU_UPLOAD` direct writes, `drivercache` trim) and **[`ka1qux/clancy-larp`](https://github.com/ka1qux/clancy-larp)**.
+- **Androtim (`MiniXS` v2.3 Moonshot v6)** (`release_dynamic_batch`, 3D subresource barrier coalescing, `recent_tex` ring cache, and VRAM research).
+- **[`RicerBoy/DropItLikeItsHot`](https://github.com/RicerBoy/DropItLikeItsHot)** (`submit-ahead`, `GPU_UPLOAD` direct writes, `drivercache` trim, seqlock `upload_snapshot`) and **[`ka1qux/clancy-larp`](https://github.com/ka1qux/clancy-larp)** (worker PSO `prebind`).
 
 Licensed under **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)**. See [LICENSE](LICENSE).
