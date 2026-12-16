@@ -72,15 +72,15 @@ fn tune_allocator() {
 }
 
 /// The build's identity (`build.rs` `build_id`), kept in the executable as
-/// `VODKA-BUILD-ID:<id>;` for the release script to check and logged at start.
+/// `OPEX-BUILD-ID:<id>;` and logged at start.
 #[used]
-static BUILD_ID: &str = concat!("VODKA-BUILD-ID:", env!("VODKA_BUILD_ID"), ";");
+static BUILD_ID: &str = concat!("OPEX-BUILD-ID:v3.0-", env!("VODKA_BUILD_ID"), ";");
 
 #[derive(Parser)]
 #[command(
-    name = "vodka",
+    name = "opex",
     version,
-    about = "VODKA — Run an Xbox Series title natively on Windows"
+    about = "Opex v3.0 — Performance-focused Windows D3D12 compatibility runtime"
 )]
 struct Cli {
     #[command(subcommand)]
