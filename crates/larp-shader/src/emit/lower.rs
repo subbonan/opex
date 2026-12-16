@@ -3043,6 +3043,43 @@ fn lane_constant_masks(st: &Structured) -> bool {
 
 /// The widest wave the host GPU runs (0: not known â€“ no host-specific forms); see
 /// [`set_host_max_wave`].
+/// Whether the runtime device reported native 16-bit shader operations.
+static HOST_NATIVE_FP16: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_host_native_fp16(supported: bool) {
+    HOST_NATIVE_FP16.store(supported, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_NATIVE_FP16: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether native SM 6.2 `half` lowering is active (`LARP_FP16_FULL`).
+/// Defaults to ON on capable NVIDIA hardware (disable with `LARP_FP16_FULL=0`),
+/// and opt-in (`LARP_FP16_FULL=1`) on other hardware reporting `Native16BitShaderOpsSupported`.
+pub fn native_fp16_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = TEST_NATIVE_FP16.get() {
+        return enabled;
+    }
+    if !HOST_NATIVE_FP16.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    match *OVERRIDE.get_or_init(|| match std::env::var("LARP_FP16_FULL") {
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" | "no" => Some(false),
+            "1" | "on" | "true" | "yes" => Some(true),
+            _ => None,
+        },
+        Err(_) => None,
+    }) {
+        Some(v) => v,
+        None => host_nvidia(),
+    }
+}
+
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static HOST_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static HOST_IS_AMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -5692,18 +5729,19 @@ impl<'a> Lower<'a> {
         if let Some(g) = guard {
             missing = self.s.m.bin(c, Bin::And, missing, g);
         }
-        let places = k(self, MEMORY_FAULTS - 1);
-        let place = self.s.m.bin(c, Bin::URem, page, places);
-        let one = k(self, 1);
-        let place = self.s.m.bin(c, Bin::Add, place, one);
-        let k2 = k(self, 2);
-        let place = self.s.m.bin(c, Bin::Shl, place, k2);
         let faults = self.s.root_uav_handle(SLOT_FAULTS);
         let void = self.s.t.void;
         let mask = self.s.m.i8(1);
         let at = self.begin_guarded(Some(missing));
+        let fc = self.cur;
+        let places = k(self, MEMORY_FAULTS - 1);
+        let place = self.s.m.bin(fc, Bin::URem, page, places);
+        let one = k(self, 1);
+        let place = self.s.m.bin(fc, Bin::Add, place, one);
+        let k2 = k(self, 2);
+        let place = self.s.m.bin(fc, Bin::Shl, place, k2);
         self.s.op(
-            self.cur,
+            fc,
             "rawBufferStore.i32",
             Attr::NoUnwind,
             void,
@@ -6276,6 +6314,25 @@ impl<'a> Lower<'a> {
             46,
             &[a, b, c],
         )
+    }
+
+    fn native_half_bin(&mut self, op: &str, a: V, b: V) -> V {
+        let c = self.cur;
+        let i16 = self.s.m.int(16);
+        let half = self.s.half();
+        let [a, b] = [a, b].map(|bits| {
+            let bits = self.s.m.cast(c, Cast::Trunc, bits, i16);
+            self.s.m.cast(c, Cast::Bitcast, bits, half)
+        });
+        let result = match op {
+            "add_f16" => self.s.m.bin(c, Bin::Add, a, b),
+            "sub_f16" => self.s.m.bin(c, Bin::Sub, a, b),
+            "subrev_f16" => self.s.m.bin(c, Bin::Sub, b, a),
+            "mul_f16" => self.s.m.bin(c, Bin::Mul, a, b),
+            _ => unreachable!("a native half binary operation"),
+        };
+        let bits = self.s.m.cast(c, Cast::Bitcast, result, i16);
+        self.s.m.cast(c, Cast::ZExt, bits, self.s.t.i32)
     }
 
     /// `f` narrowed to an f16 in the low bits as the console's 16-bit float results are:
@@ -14738,6 +14795,20 @@ impl<'a> Lower<'a> {
             let f = self.fsrc(inst, 0)?;
             return float_result(self, f);
         }
+        // The f32 FMad path rounds twice. Keep that rounding for f16
+        // multiply-adds, where a native half FMad can cross a tie the other way.
+        if native_fp16_enabled()
+            && self.mode16 == Some(0)
+            && v.omod == 0
+            && !v.clamp
+            && v.abs == 0
+            && v.neg == 0
+            && matches!(name, "v_add_f16" | "v_sub_f16" | "v_subrev_f16" | "v_mul_f16")
+        {
+            let (a, b) = (self.half_src(inst, 0)?, self.half_src(inst, 1)?);
+            let result = self.native_half_bin(&name[2..], a, b);
+            return self.write_half(inst, result, guard);
+        }
         if float2.contains(&name) {
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
             let r = match name {
@@ -15031,11 +15102,17 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let f32t = self.s.t.f32;
         let mut halves = Vec::new();
+        let native = native_fp16_enabled()
+            && self.mode16 == Some(0)
+            && !v.clamp
+            && v.neg == 0
+            && v.neg_hi == 0
+            && matches!(op, "add_f16" | "mul_f16");
         for high in [false, true] {
             let mut xs = Vec::new();
             for k in 0..n {
                 let h = self.packed_src(inst, k, high, float)?;
-                if float {
+                if float && !native {
                     let mut f = self
                         .s
                         .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[h]);
@@ -15049,7 +15126,9 @@ impl<'a> Lower<'a> {
                     xs.push(h);
                 }
             }
-            let r = if float {
+            let r = if native {
+                self.native_half_bin(op, xs[0], xs[1])
+            } else if float {
                 let mut f = match op {
                     "add_f16" => self.s.m.bin(c, Bin::Add, xs[0], xs[1]),
                     "mul_f16" => self.s.m.bin(c, Bin::Mul, xs[0], xs[1]),
