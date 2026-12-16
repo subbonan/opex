@@ -30,10 +30,20 @@
    - Hoists fault-ring integer remainder & index math inside the cold missing-page guard branch, removing an integer division from every hot title-memory access.
 4. **Device-Local `DEFAULT VRAM` Ray-Tracing Counts (`#2335`):**
    - Allocates RT shader atomic counter buffers in device-local VRAM in release builds instead of PCIe CPU-shared system memory (retains CPU mapping under `--features diagnostics`).
-5. **Dynamic Kept-Mip Headroom Ceiling (`#100`, `ExzoTikStyle`):**
+5. **4-Byte Heap-Word SRV Offsets (`#6846` / `#6847`, LarpCity Dec 15):**
+   - Encodes 4/8/12-byte offset steps inside `BYTES_IN_HEAP` (`BYTES_PLACE = 0x3000_0000`) so raw SRVs at any 4-byte offset in the fed graphics heap read in place without creating per-frame host descriptors.
+6. **Dynamic Kept-Mip Headroom Ceiling (`#100`, `ExzoTikStyle`, Dec 15):**
    - Unlocks up to **10% of target VRAM (up to 2048 MiB, 4× over the 512 MiB default cap)** on 16+ GB VRAM / 30+ GiB RAM systems with 250 ms throttled physical-RAM & commit hysteresis (`8/6 GiB` free RAM, `512/256 MiB` commit), slashing texture re-streaming stutters while preserving `LARP_KEPT_MIPS_MB` overrides and card-budget eviction.
-6. **Batch Dynamic Descriptor Release (`MiniXS v2.3 Moonshot v6`):**
-   - Replaces per-range `SHADER_HEAPS.read()` lock loops in `State::drop`, `State::tables_done`, `State::clear`, and rollback paths with single-lock `release_dynamic_batch` + cached heap-pointer lookup.
+7. **Thread-Exit Staging Slot Reclaim (`#6885`, LarpCity Dec 15):**
+   - Holds `Weak<Mutex<Mine>>` in the sweep registry and returns unused staging descriptor slots immediately when recording threads exit.
+8. **MiniXS v2.3 Moonshot v6 Draw & Barrier Breakthroughs (`Androtim/MiniXS`):**
+   - **Batch Dynamic Descriptor Release (`release_dynamic_batch`):** holds `SHADER_HEAPS.read()` once per batch with cached heap-pointer lookup across `State::drop`, `State::tables_done`, `State::clear`, and rollback paths.
+   - **3D Subresource Bracket Barrier Coalescing (`coalesce_texture_barriers_tail`):** collapses per-mip/slice texture bracket transitions into `WHOLE` or minimal 3D `[mip, slice, plane]` boxes.
+   - **4-Slot `recent_tex` Ring Cache:** skips repeated `host_side` / `copies` / `depth_and_unordered` lookups when alternating subresource barriers across multiple textures.
+9. **Default-ON Worker PSO Prebind for Startup & In-World Graphics/Mesh Pipelines (`Clancy v1.9.2` / `bandaid`):**
+   - Finalizes newly compiled startup and in-world graphics/mesh PSOs on background worker threads via private direct command lists before publishing them to draw threads (opt-out with `LARP_PSO_PREBIND=0`), eliminating multi-second first-draw driving stalls.
+10. **Atomic Seqlock `upload_snapshot` (`DILIH v1.4.2`):**
+    - Captures readback buffer upload bytes and their BLAKE3 hash atomically under the `seq` seqlock so concurrent GPU landings cannot race with uploads or trigger false full-buffer resends.
 
 ### Inherited Core Architecture (`Vodka v0.7.6` + `LarpCity` + `DILIH`)
 - **Promoted Direct Resource Bindings (`VSH5` + `.cbvs`/`.srvs`/`.tsrvs`/`.tuavs`)** & **202 HLSL replacement shaders** (with NVIDIA sun-tile `lean` routing and enhanced-barrier rain/particle fixes).
