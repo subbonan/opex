@@ -4,7 +4,7 @@
 //! NVIDIA's Windows driver keeps settings per application in profiles (its
 //! driver settings database, by the program's file name) and applies a
 //! process's profile to it. Setting [`SETTING`] is not in NVAPI's header;
-//! with bit [`BIT`] the driver's heap for shaders is larger, and without it
+//! its value is a byte count. With a small heap,
 //! the title under the layer is reported to crash on that driver. Until now
 //! each user set it by hand with NVIDIA Profile Inspector (a profile, the
 //! setting, the program added to it). Those steps are made here through
@@ -15,7 +15,7 @@
 //!   and used. With none, the program's file name is put into a profile of
 //!   our own ([`PROFILE`]), made if it is not there, so a renamed program
 //!   gets its own entry in the same profile.
-//! - The bit is added to the value the profile has, and the database is
+//! - By default the heap is raised to at least 1024 MiB. The database is
 //!   saved only when the profile or the value changed: every start after
 //!   the first reads and writes nothing more.
 //! - The change is the user's driver configuration: it stays when the
@@ -26,7 +26,7 @@
 //!   `NvAPI_DRS_SetSetting` to a user without them with
 //!   `NVAPI_INVALID_USER_PRIVILEGE` (-137, `nvapi_lite_common.h`), and the
 //!   game is not started as administrator. So the steps are also the
-//!   command `larp nvprofile` ([`command`]), whose exit code says whether
+//!   command `vodka nvprofile` ([`command`]), whose exit code says whether
 //!   it needs those rights; the Windows package's `configure.cmd` runs it
 //!   as the user and, where it says so, again as administrator (one prompt
 //!   of Windows'), before the game is ever started. At each start the game
@@ -53,9 +53,27 @@ const FIND_APPLICATION_BY_NAME: u32 = 0xEEE5_66B2;
 const SET_SETTING: u32 = 0x577D_D202;
 const GET_SETTING: u32 = 0x73BF_8338;
 
-/// The setting and the bit of its value that is set.
+/// The setting (`0x001ABC0F`) is the NVIDIA driver's shader heap size in
+/// bytes (`0x4000_0000` = 1024 MiB, `0x8000_0000` = 2048 MiB; Vodka #1124).
 const SETTING: u32 = 0x001A_BC0F;
-const BIT: u32 = 0x4000_0000;
+const DEFAULT_MB: u32 = 1024;
+const MIN_BYTES: u32 = DEFAULT_MB * 1024 * 1024;
+/// Upper bound for explicit overrides (3072 MiB = 3 GiB).
+const MAX_MB: u32 = 3072;
+
+/// Chooses the target shader-heap byte count for [`SETTING`].
+///
+/// Without an explicit `--mb`, any profile already at or above [`MIN_BYTES`]
+/// (e.g. 2048 MiB = `0x8000_0000`) is kept untouched, while smaller or unset
+/// profiles are raised to [`MIN_BYTES`]. With `--mb <MB>`, the profile is set
+/// to that exact size (in bytes).
+fn select_heap_bytes(before: u32, mb: Option<u32>) -> Result<u32, String> {
+    match mb {
+        Some(m) if (1..=MAX_MB).contains(&m) => Ok(m * 1024 * 1024),
+        Some(m) => Err(format!("--mb {m} out of range (expected 1..={MAX_MB} MiB)")),
+        None => Ok(if before >= MIN_BYTES { before } else { MIN_BYTES }),
+    }
+}
 
 /// The profile a program with none is put into.
 const PROFILE: &str = "larp";
@@ -252,9 +270,13 @@ fn ok(status: i32, call: &str) -> Result<(), Refused> {
     if status == 0 { Ok(()) } else { Err(Refused { why: format!("{call}: status {status}"), status }) }
 }
 
-/// Has the bit in the setting of this program's profile (the module's
+/// Has the shader heap size in this program's profile (the module's
 /// comment), through `api`.
-fn write(api: &Api) -> Result<Done, Refused> {
+fn write(api: &Api, mb: Option<u32>) -> Result<Done, Refused> {
+    // Validate `--mb` before opening an NVAPI session.
+    if mb.is_some() {
+        select_heap_bytes(0, mb)?;
+    }
     let path = std::env::current_exe().map_err(|e| format!("the program's path: {e}"))?;
     let file = path.file_name().and_then(|n| n.to_str()).ok_or("the program's file name is not text")?;
     let mut full = path.to_str().and_then(text).ok_or("the program's path does not fit an NVAPI string")?;
@@ -312,7 +334,7 @@ fn write(api: &Api) -> Result<Done, Refused> {
         SETTING_NOT_FOUND => 0,
         _ => return Err(Refused { why: format!("NvAPI_DRS_GetSetting: status {status}"), status }),
     };
-    let now = before | BIT;
+    let now = select_heap_bytes(before, mb)?;
     if now != before {
         let mut setting = zeroed::<Setting>();
         setting.version = crate::reflex::version::<Setting>();
@@ -332,18 +354,23 @@ fn write(api: &Api) -> Result<Done, Refused> {
 pub enum Outcome {
     /// No NVAPI driver settings here (Wine, another card's driver): why.
     NotHere(String),
-    /// The bit was in the profile already: the setting's value.
+    /// The existing heap size in bytes already satisfies the request.
     Set(u32),
-    /// The bit was written.
+    /// The profile or heap size changed.
     Written(Done),
     /// A step failed: why, and whether it was refused for want of
     /// administrator rights.
     Refused { why: String, needs_administrator: bool },
 }
 
-/// Has the bit in this program's profile (the module's comment), saying
-/// what was found or done.
+/// Ensures the shader heap size in this program's profile (default >= 1024 MiB,
+/// or an explicit `mb` when requested via `nvprofile --mb <MB>`).
 pub fn ensure() -> Outcome {
+    ensure_mb(None)
+}
+
+/// Like [`ensure`], with an optional explicit size in MiB.
+pub fn ensure_mb(mb: Option<u32>) -> Outcome {
     // GPU unit tests can create a real host. Keep the test executable out
     // of the driver's settings database (hodenbaer #1496, 15fe5a33).
     if cfg!(test) {
@@ -356,16 +383,34 @@ pub fn ensure() -> Outcome {
         Ok(api) => api,
         Err(why) => return Outcome::NotHere(why),
     };
-    match write(&api) {
+    match write(&api, mb) {
         Ok(Done { added: false, before, now }) if before == now => Outcome::Set(now),
         Ok(done) => Outcome::Written(done),
         Err(Refused { why, status }) => Outcome::Refused { why, needs_administrator: status == INVALID_USER_PRIVILEGE },
     }
 }
 
-#[test]
-fn gpu_tests_leave_the_driver_profile_alone() {
-    assert!(matches!(ensure(), Outcome::NotHere(why) if why == "driver profile changes disabled in GPU tests"));
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gpu_tests_leave_the_driver_profile_alone() {
+        assert!(matches!(ensure(), Outcome::NotHere(why) if why == "driver profile changes disabled in GPU tests"));
+    }
+
+    #[test]
+    fn shader_heap_size_preserves_2gib_and_honors_mb() {
+        assert_eq!(select_heap_bytes(0, None).unwrap(), 0x4000_0000);
+        assert_eq!(select_heap_bytes(0x2000_0000, None).unwrap(), 0x4000_0000);
+        assert_eq!(select_heap_bytes(0x4000_0000, None).unwrap(), 0x4000_0000);
+        // 2048 MiB must stay 0x8000_0000 and never be OR'd to 0xC000_0000 (Vodka #1124).
+        assert_eq!(select_heap_bytes(0x8000_0000, None).unwrap(), 0x8000_0000);
+        assert_eq!(select_heap_bytes(0x4000_0000, Some(2048)).unwrap(), 0x8000_0000);
+        assert_eq!(select_heap_bytes(0x8000_0000, Some(1024)).unwrap(), 0x4000_0000);
+        assert!(select_heap_bytes(0, Some(0)).is_err());
+        assert!(select_heap_bytes(0, Some(4096)).is_err());
+    }
 }
 
 /// Before the host device is made: the setting is in this program's driver
@@ -388,15 +433,15 @@ pub(crate) fn apply() {
         ),
         Outcome::Refused { why, needs_administrator: true } => tracing::warn!(
             %setting,
-            bit = format_args!("{BIT:#010x}"),
+            min_bytes = format_args!("{MIN_BYTES:#010x}"),
             why,
             "NVIDIA driver profile: the shader heap setting is not set, and writing it needs administrator rights: \
-             run `larp nvprofile` as administrator once (the package's configure.cmd does, with one prompt), or set \
-             it by hand in this program's profile (NVIDIA Profile Inspector)"
+             run `vodka nvprofile --mb 2048` (or `vodka nvprofile`) as administrator once (the package's configure.cmd \
+             does, with one prompt), or set it by hand in this program's profile (NVIDIA Profile Inspector)"
         ),
         Outcome::Refused { why, needs_administrator: false } => tracing::warn!(
             %setting,
-            bit = format_args!("{BIT:#010x}"),
+            min_bytes = format_args!("{MIN_BYTES:#010x}"),
             why,
             "NVIDIA driver profile: the shader heap setting could not be written; set it by hand in this program's \
              profile (NVIDIA Profile Inspector)"
@@ -404,26 +449,35 @@ pub(crate) fn apply() {
     }
 }
 
-/// `larp nvprofile`: [`ensure`], said in one line on standard output. The
-/// exit code: 0 the setting is set (now or before), 1 a step failed, 2 the
-/// write needs administrator rights, 3 nothing to do here (no NVIDIA
-/// driver settings).
+/// `vodka nvprofile [--mb <MB>]`: [`ensure_mb`], said in one line on standard
+/// output. The exit code: 0 the setting is set (now or before), 1 a step
+/// failed, 2 the write needs administrator rights, 3 nothing to do here (no
+/// NVIDIA driver settings).
 pub fn command() -> i32 {
+    command_mb(None)
+}
+
+/// `vodka nvprofile --mb <MB>`.
+pub fn command_mb(mb: Option<u32>) -> i32 {
     let path = std::env::current_exe().map_or_else(|_| "this program".to_owned(), |p| p.display().to_string());
-    match ensure() {
+    match ensure_mb(mb) {
         Outcome::NotHere(why) => {
             println!("NVIDIA driver profile: nothing to set here ({why})");
             3
         }
         Outcome::Set(now) => {
-            println!("NVIDIA driver profile: the shader heap setting is set for {path} ({SETTING:#010x} = {now:#010x})");
+            println!(
+                "NVIDIA driver profile: the shader heap setting is set for {path} ({SETTING:#010x} = {now:#010x}, {} MiB)",
+                now / (1024 * 1024)
+            );
             0
         }
         Outcome::Written(Done { added, before, now }) => {
             let profile = if added { format!(" in profile \"{PROFILE}\", the program added to it") } else { String::new() };
             println!(
                 "NVIDIA driver profile: the shader heap setting written for {path}{profile} ({SETTING:#010x}: \
-                 {before:#010x} -> {now:#010x})"
+                 {before:#010x} -> {now:#010x}, {} MiB)",
+                now / (1024 * 1024)
             );
             0
         }

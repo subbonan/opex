@@ -91,6 +91,7 @@ mod fillclose;
 mod formatviews;
 mod halves;
 mod host;
+pub use host::flush_bench_frames;
 mod indirect;
 pub mod list;
 #[cfg(feature = "diagnostics")]

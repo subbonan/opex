@@ -3457,6 +3457,39 @@ pub fn host_nvidia() -> bool {
     HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+fn ping_pong_exchange_for(nvidia: bool, value: Option<&str>) -> bool {
+    match value.map(str::trim) {
+        Some(s) if s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true") => true,
+        Some(s) if s == "0" || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false") => false,
+        _ => !nvidia,
+    }
+}
+
+#[cfg(test)]
+mod ping_pong_exchange_tests {
+    use super::ping_pong_exchange_for;
+
+    #[test]
+    fn default_depends_on_host() {
+        for value in [None, Some(""), Some("auto"), Some("invalid")] {
+            assert!(!ping_pong_exchange_for(true, value));
+            assert!(ping_pong_exchange_for(false, value));
+        }
+    }
+
+    #[test]
+    fn explicit_override_wins_on_either_host() {
+        for nvidia in [false, true] {
+            for value in ["1", " On ", "TRUE"] {
+                assert!(ping_pong_exchange_for(nvidia, Some(value)));
+            }
+            for value in ["0", "OFF", " False "] {
+                assert!(!ping_pong_exchange_for(nvidia, Some(value)));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     /// For tests on this thread: whether user-data rows add the host's zero
@@ -7403,16 +7436,11 @@ impl<'a> Lower<'a> {
     }
 
     /// Whether Wave64-on-Wave32 2-bank ping-pong LDS exchanges are active
-    /// (default ON; disable with `LARP_PINGPONG_EXCHANGE=0`).
+    /// (off by default on NVIDIA, on elsewhere).
     fn ping_pong_exchange_enabled() -> bool {
-        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ENABLED.get_or_init(|| match std::env::var("LARP_PINGPONG_EXCHANGE") {
-            Ok(raw) => {
-                let s = raw.trim();
-                !(s == "0" || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false"))
-            }
-            Err(_) => true,
-        })
+        static SETTING: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        let value = SETTING.get_or_init(|| std::env::var("LARP_PINGPONG_EXCHANGE").ok());
+        ping_pong_exchange_for(host_nvidia(), value.as_deref())
     }
 
     /// Returns the active bank base (`pair + p`, patched by

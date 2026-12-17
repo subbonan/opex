@@ -85,6 +85,17 @@ pub(crate) fn ready() -> bool {
     asked() && crate::dlss::rr_available() && !GIVEN_UP.load(Relaxed)
 }
 
+/// Emit the final counters even when no fallback warning was logged.
+pub fn log_shutdown_summary() {
+    tracing::info!(
+        used = USED.load(Relaxed),
+        fell_back = FELL_BACK.load(Relaxed),
+        switches = SWITCHES.load(Relaxed),
+        failed_in_a_row = FAILED_IN_A_ROW.load(Relaxed),
+        "Ray Reconstruction shutdown summary"
+    );
+}
+
 pub fn status() -> String {
     if !crate::dlss::rr_available() {
         return "Unavailable (NGX SuperSamplingDenoising missing; check bin/dlss/nvngx_dlssd.dll).".to_owned();

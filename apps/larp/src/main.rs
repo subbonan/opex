@@ -257,7 +257,13 @@ enum Command {
     /// administrator rights, 3 nothing to do here.
     // VILauncher reports the hyphenated spelling (#668).
     #[command(visible_alias = "nv-profile")]
-    Nvprofile,
+    Nvprofile {
+        /// Set the NVIDIA shader heap to an explicit size in MiB (e.g. 2048
+        /// on 12+ GB cards). Without --mb, raises heaps below 1024 MiB to
+        /// 1024 MiB while keeping larger values intact (Vodka #1124).
+        #[arg(long, value_name = "MB")]
+        mb: Option<u32>,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -398,8 +404,8 @@ fn main() -> Result<()> {
             run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args)
         }
         Command::Config => show_config(),
-        Command::Nvprofile => {
-            let status = larp_hle::nvprofile::command();
+        Command::Nvprofile { mb } => {
+            let status = larp_hle::nvprofile::command_mb(mb);
             larp_core::logging::flush();
             std::process::exit(status)
         }
@@ -465,7 +471,9 @@ mod tests {
     fn nvprofile_answers_to_nv_profile_too() {
         for name in ["nvprofile", "nv-profile"] {
             let cli = Cli::try_parse_from(["vodka", name]).unwrap_or_else(|e| panic!("{name}: {e}"));
-            assert!(matches!(cli.command, Command::Nvprofile), "{name}");
+            assert!(matches!(cli.command, Command::Nvprofile { mb: None }), "{name}");
+            let cli_mb = Cli::try_parse_from(["vodka", name, "--mb", "2048"]).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(matches!(cli_mb.command, Command::Nvprofile { mb: Some(2048) }), "{name}");
             let help = Cli::try_parse_from(["vodka", name, "--help"]).err().expect("subcommand help");
             assert_eq!(help.kind(), ErrorKind::DisplayHelp, "{name}");
         }

@@ -1294,6 +1294,7 @@ mod tests {
                 "HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)",
             ),
             ("shader/emit/lower.rs", "user_zero_for(host_nvidia(), stage)"),
+            ("shader/emit/lower.rs", "ping_pong_exchange_for(host_nvidia(), value.as_deref())"),
             (
                 "shader/emit/lower.rs",
                 "resolve_host_float_bits(bits, HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed))",

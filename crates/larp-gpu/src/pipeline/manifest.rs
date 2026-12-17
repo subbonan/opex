@@ -176,6 +176,8 @@ const RUNTIME_ONLY: &[&str] = &[
     // Frame pacing and memory reporting do not change pipeline descriptions.
     "LARP_FRAME_RATE",
     "LARP_MEM_LOG",
+    "LARP_BENCH_FRAMES",
+    "LARP_LOCAL_SHADOW_ISOLATION",
     "LARP_INSTANCE_LIST_GUARD",
     "LARP_NR_DIRECT_LEGACY",
     // Input and prompts. Keep these exact so an unrelated new switch

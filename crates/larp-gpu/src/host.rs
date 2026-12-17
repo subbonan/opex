@@ -3038,6 +3038,7 @@ static BUDGET_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
 pub(crate) struct HostList {
+    pub(crate) local_shadow: local_shadow::OnList,
     pub(crate) list: ID3D12GraphicsCommandList,
     /// The same list as `ID3D12GraphicsCommandList7`, for its `Barrier`
     /// (`crate::barriers`): cast once when the list is made.
@@ -9625,6 +9626,7 @@ impl Host {
             crate::passes::watch(&list);
             let list7 = list.cast::<ID3D12GraphicsCommandList7>()?;
             Ok(HostList {
+                local_shadow: Default::default(),
                 list,
                 list7,
                 compute: is_compute,
@@ -14258,6 +14260,7 @@ impl HostList {
     /// list's last submission finished.
     fn clear(&self) {
         self._alive.used();
+        self.local_shadow.reset();
         self.id.store(fresh_id(), Ordering::Relaxed);
         self.gpu_work.store(GPU_EMPTY, Ordering::Relaxed);
         let dirty = self.dirty.swap(0, Ordering::Relaxed);
@@ -15951,6 +15954,7 @@ impl HostList {
             #[cfg(feature = "diagnostics")]
             deferred.fed_reads.check();
         }
+        self.local_shadow.submitted();
         // Diagnostics: the pass recorder's executions on the list get their
         // submission (`crate::passrec`).
         #[cfg(feature = "diagnostics")]
@@ -17279,6 +17283,123 @@ fn hitch_copy_samples_straddle_the_second_counter_reset() {
     assert_eq!(copies.sample([5, 6]), [5, 6]);
 }
 
+/// Optional per-frame benchmark CSV recorder (`LARP_BENCH_FRAMES=<path>`).
+/// When unset, recording only checks the cached option.
+struct BenchFrames {
+    path: std::path::PathBuf,
+    flush_marker: std::path::PathBuf,
+    rows: Vec<(u128, u32, u64)>,
+    flushed: bool,
+}
+
+impl BenchFrames {
+    fn from_env() -> Option<Self> {
+        let raw = std::env::var_os("LARP_BENCH_FRAMES")?;
+        if raw.is_empty() {
+            return None;
+        }
+        let path = std::path::PathBuf::from(raw);
+        let flush_marker = path.with_extension("flush");
+        Some(Self {
+            path,
+            flush_marker,
+            rows: Vec::with_capacity(32_768),
+            flushed: false,
+        })
+    }
+
+    fn record(&mut self, dt_us: u32, draws: u64) {
+        if self.flushed {
+            return;
+        }
+        if let Ok(stamp) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+            self.rows.push((stamp.as_micros(), dt_us, draws));
+        }
+    }
+
+    fn maybe_flush(&mut self) {
+        if self.flushed || !self.flush_marker.exists() {
+            return;
+        }
+        self.flush_now();
+    }
+
+    fn flush_now(&mut self) {
+        if self.flushed || self.rows.is_empty() {
+            return;
+        }
+        use std::io::Write;
+        let tmp = self.path.with_extension("csv.tmp");
+        let write_ok = (|| -> std::io::Result<()> {
+            if let Some(parent) = self.path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let file = std::fs::File::create(&tmp)?;
+            let mut w = std::io::BufWriter::with_capacity(64 * 1024, file);
+            for &(stamp_us, dt_us, draws) in &self.rows {
+                writeln!(w, "{stamp_us},{dt_us},{draws}")?;
+            }
+            w.flush()?;
+            drop(w);
+            std::fs::rename(&tmp, &self.path)?;
+            Ok(())
+        })();
+        match write_ok {
+            Ok(()) => {
+                self.flushed = true;
+                tracing::info!(
+                    frames = self.rows.len(),
+                    path = %self.path.display(),
+                    "bench: wrote per-frame CSV (LARP_BENCH_FRAMES)"
+                );
+            }
+            Err(err) => {
+                let _ = std::fs::remove_file(&tmp);
+                tracing::warn!(%err, path = %self.path.display(), "bench: failed to write frames CSV");
+            }
+        }
+    }
+}
+
+impl Drop for BenchFrames {
+    fn drop(&mut self) {
+        self.flush_now();
+    }
+}
+
+#[test]
+fn bench_exit_flush_writes_once_without_a_marker() {
+    let path = std::env::temp_dir().join(format!("larp-bench-{}.csv", std::process::id()));
+    let mut bench = BenchFrames {
+        flush_marker: path.with_extension("flush"),
+        path: path.clone(),
+        rows: vec![(123, 456, 789)],
+        flushed: false,
+    };
+    bench.flush_now();
+    assert!(bench.flushed);
+    bench.record(100, 200);
+    bench.flush_now();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "123,456,789\n");
+    std::fs::remove_file(path).unwrap();
+}
+
+static BENCH_FRAMES: OnceLock<Option<Mutex<BenchFrames>>> = OnceLock::new();
+
+fn bench_frames_cell() -> Option<&'static Mutex<BenchFrames>> {
+    BENCH_FRAMES
+        .get_or_init(|| BenchFrames::from_env().map(Mutex::new))
+        .as_ref()
+}
+
+/// Flushes any recorded `LARP_BENCH_FRAMES` CSV rows before process exit
+/// (called from `lifecycle::end()` prior to `TerminateProcess`).
+pub fn flush_bench_frames() {
+    if let Some(Some(cell)) = BENCH_FRAMES.get() {
+        cell.lock().unwrap_or_else(|e| e.into_inner()).flush_now();
+    }
+}
+
 /// The frame rate, shown in the window's caption every second and logged
 /// every few seconds.
 struct Meter {
@@ -17298,6 +17419,7 @@ struct Meter {
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
     plots: Plots,
+    bench: Option<&'static Mutex<BenchFrames>>,
 }
 
 impl Meter {
@@ -17316,6 +17438,7 @@ impl Meter {
             back_copies: HitchCopies::default(),
             caption: None,
             plots: Plots::new(),
+            bench: bench_frames_cell(),
         }
     }
 
@@ -17374,6 +17497,9 @@ impl Meter {
         if let Some(before) = self.presented.replace(now) {
             let dt_us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
             self.intervals.push(dt_us);
+            if let Some(bench) = self.bench {
+                bench.lock().unwrap_or_else(|e| e.into_inner()).record(dt_us, frame_draws);
+            }
             if thresh > 0 && u64::from(dt_us) >= thresh && !crate::pipeline::startup_active() {
                 // Samples overlap across workers and nested waits. They
                 // cannot be summed or subtracted from wall-clock time.
@@ -17427,6 +17553,9 @@ impl Meter {
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
             return;
+        }
+        if let Some(bench) = self.bench {
+            bench.lock().unwrap_or_else(|e| e.into_inner()).maybe_flush();
         }
         let drawn = crate::draw::drawn();
         let frames = f64::from(self.frames);
@@ -21861,5 +21990,278 @@ mod removal_report_tests {
         assert_eq!(plane_range(partial, shape), Some(partial));
         assert_eq!(plane_range(crate::barriers::WHOLE, shape), Some([0, 4, 0, 3, 0, 2]));
         assert_eq!(plane_range([3, 2, 0, 1, 0, 1], shape), None);
+    }
+}
+
+mod local_shadow {
+    //! Workaround for a full clear and auxiliary draws reusing a local shadow
+    //! map after the scene's depth pass (Vodka PR #3392). Keeps the original
+    //! view available for sampling and gives the auxiliary list its own
+    //! write-only target.
+    mod history {
+        //! Track a recurring main-view depth target without retaining game resources.
+        #[derive(Default)]
+        pub(super) struct History {
+            key: (usize, usize),
+            last: u64,
+            streak: u32,
+        }
+
+        impl History {
+            pub(super) const fn new() -> Self {
+                Self { key: (0, 0), last: 0, streak: 0 }
+            }
+
+            pub(super) fn observe(&mut self, key: (usize, usize), frame: u64) {
+                if self.key == key && self.last == frame {
+                    return;
+                }
+                let consecutive = self.key == key && self.last.checked_add(1) == Some(frame);
+                self.streak = if consecutive { self.streak.saturating_add(1) } else { 1 };
+                self.key = key;
+                self.last = frame;
+            }
+
+            pub(super) fn matches(&self, key: (usize, usize), frame: u64) -> bool {
+                self.streak >= 2 && key == self.key && frame.checked_sub(self.last).is_some_and(|age| age <= 3)
+            }
+        }
+
+        #[cfg(test)]
+        mod tests {
+            use super::History;
+            const MAP: (usize, usize) = (1, 2);
+
+            #[test]
+            fn requires_two_distinct_consecutive_frames() {
+                let mut h = History::new();
+                h.observe(MAP, 20);
+                h.observe(MAP, 20);
+                assert!(!h.matches(MAP, 21));
+                h.observe(MAP, 22);
+                assert!(!h.matches(MAP, 22));
+                h.observe(MAP, 23);
+                assert!(h.matches(MAP, 23));
+                assert!(h.matches(MAP, 26));
+                assert!(!h.matches(MAP, 27));
+                assert!(!h.matches(MAP, 22));
+            }
+
+            #[test]
+            fn a_recycled_address_must_requalify() {
+                let mut h = History::new();
+                h.observe(MAP, 1);
+                h.observe(MAP, 2);
+                assert!(!h.matches((1, 3), 2));
+                assert!(!h.matches((3, 2), 2));
+                h.observe((1, 3), 3);
+                assert!(!h.matches((1, 3), 4));
+                assert!(!h.matches(MAP, 4));
+            }
+        }
+    }
+
+    use crate::host::HostList;
+    use crate::pipeline::host::HostPipeline;
+    use history::History;
+    use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering::Relaxed};
+    use std::sync::{Mutex, OnceLock};
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    use windows::core::Interface;
+
+    static HISTORY: Mutex<History> = Mutex::new(History::new());
+
+    fn enabled() -> bool {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            let active = std::env::var_os("LARP_LOCAL_SHADOW_ISOLATION").is_none_or(|v| v != "0");
+            if active {
+                tracing::info!("local shadow isolation enabled");
+            }
+            active
+        })
+    }
+
+    const EMPTY: u8 = 0;
+    const SKIN: u8 = 1;
+    const PAIR: u8 = 2;
+    const OTHER: u8 = 3;
+    const PRIVATE: u8 = 4;
+
+    struct Scratch {
+        texture: ID3D12Resource,
+        view: D3D12_DEPTH_STENCIL_VIEW_DESC,
+        draws: u32,
+    }
+
+    // A list is recorded by one worker at a time. As with other per-list
+    // recording state, the submission and reset are externally synchronized.
+    #[derive(Default)]
+    pub(crate) struct OnList {
+        phase: AtomicU8,
+        resource: AtomicUsize,
+        native: AtomicUsize,
+        scratch: Mutex<Option<Scratch>>,
+    }
+
+    impl OnList {
+        pub(crate) fn reset(&self) {
+            if self.phase.swap(EMPTY, Relaxed) == PRIVATE {
+                self.scratch.lock().unwrap_or_else(|e| e.into_inner()).take();
+            }
+        }
+
+        pub(crate) fn drawn(&self, list: &HostList, resource: usize, p: &HostPipeline) {
+            if !enabled() {
+                return;
+            }
+            let phase = self.phase.load(Relaxed);
+            if phase == OTHER {
+                return;
+            }
+            if phase == PRIVATE {
+                if self.resource.load(Relaxed) == resource {
+                    self.bind_private(list);
+                }
+                return;
+            }
+            if phase != EMPTY && self.resource.load(Relaxed) != resource {
+                self.phase.store(OTHER, Relaxed);
+                return;
+            }
+            if phase == PAIR {
+                return;
+            }
+            let [mesh, pixel] = p.stages.as_slice() else {
+                if phase == EMPTY {
+                    self.phase.store(OTHER, Relaxed);
+                }
+                return;
+            };
+            match (phase, mesh.shader.hash.as_str(), pixel.shader.hash.as_str()) {
+                (EMPTY, "f0c7efd2aceb2aaa", "7d85c9cab3c80721") => {
+                    // MS_VS_DepthSkin / PS_LinearDepthOpaque, followed by
+                    // MS_VS_LinearDepthPreSkin / PS_LinearDepth on this same DSV.
+                    let Some(texture) = crate::resource::host_resource(resource as crate::object::This) else {
+                        self.phase.store(OTHER, Relaxed);
+                        return;
+                    };
+                    self.native.store(texture.as_raw() as usize, Relaxed);
+                    self.resource.store(resource, Relaxed);
+                    self.phase.store(SKIN, Relaxed);
+                }
+                (SKIN, "75dd8eca48991f6f", "66a58953109df25c") => self.phase.store(PAIR, Relaxed),
+                (EMPTY, _, _) => self.phase.store(OTHER, Relaxed),
+                _ => {}
+            }
+        }
+
+        // Publish the observation in submission order, not worker recording order.
+        pub(crate) fn submitted(&self) {
+            match self.phase.load(Relaxed) {
+                PAIR => {
+                    let key = (self.resource.load(Relaxed), self.native.load(Relaxed));
+                    HISTORY.lock().unwrap_or_else(|e| e.into_inner()).observe(key, crate::queue::presented() + 1);
+                }
+                PRIVATE => {
+                    if let Some(s) = self.scratch.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                        tracing::info!(
+                            frame = crate::queue::presented() + 1,
+                            draws = s.draws,
+                            "local shadow isolation applied"
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        pub(crate) fn clear(
+            &self,
+            list: &HostList,
+            resource: usize,
+            texture: &ID3D12Resource,
+            view: Option<D3D12_DEPTH_STENCIL_VIEW_DESC>,
+            full: bool,
+        ) -> Option<ID3D12Resource> {
+            if !enabled() || list.compute {
+                return None;
+            }
+            if self.phase.load(Relaxed) == PRIVATE {
+                return self
+                    .scratch
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .filter(|_| self.resource.load(Relaxed) == resource)
+                    .map(|s| s.texture.clone());
+            }
+            if self.phase.swap(OTHER, Relaxed) != EMPTY || !full {
+                return None;
+            }
+            let key = (resource, texture.as_raw() as usize);
+            if !HISTORY.lock().unwrap_or_else(|e| e.into_inner()).matches(key, crate::queue::presented() + 1) {
+                return None;
+            }
+            let view = view?;
+            if !matches!(view.ViewDimension, D3D12_DSV_DIMENSION_TEXTURE2D | D3D12_DSV_DIMENSION_TEXTURE2DARRAY)
+                || view.Flags.0 != 0
+                || view.Format != DXGI_FORMAT_D16_UNORM
+            {
+                return None;
+            }
+            // SAFETY: the caller holds the live clear target.
+            let mut desc = unsafe { texture.GetDesc() };
+            if desc.Width != 1024
+                || desc.Height != 1024
+                || desc.Format != DXGI_FORMAT_R16_TYPELESS
+                || desc.MipLevels != 1
+                || desc.DepthOrArraySize != 1
+                || desc.SampleDesc.Count != 1
+            {
+                return None;
+            }
+            let host = crate::host::host()?;
+            desc.Alignment = 0;
+            desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+            desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let mut made: Option<ID3D12Resource> = None;
+            // SAFETY: matching single-plane depth texture, kept in depth-write
+            // state for its entire lifetime. No game SRVs refer to this allocation.
+            let result = unsafe {
+                host.device.CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                    None,
+                    &mut made,
+                )
+            };
+            if let Err(error) = result {
+                tracing::warn!(%error, "local shadow isolation unavailable, using original target");
+                return None;
+            }
+            let target = made?;
+            list.keep(&target);
+            *self.scratch.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(Scratch { texture: target.clone(), view, draws: 0 });
+            self.resource.store(resource, Relaxed);
+            self.phase.store(PRIVATE, Relaxed);
+            Some(target)
+        }
+
+        fn bind_private(&self, list: &HostList) {
+            let mut slot = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(s) = slot.as_mut() else { return };
+            let Some(host) = crate::host::host() else { return };
+            let handle = host.dsv(&s.texture, Some(&s.view));
+            // SAFETY: only depth-only draws on the diverted list reach this point.
+            // Rebind even if OMSetRenderTargets preceded the clear.
+            unsafe { list.list.OMSetRenderTargets(0, None, false, Some(&raw const handle)) };
+            s.draws += 1;
+        }
     }
 }

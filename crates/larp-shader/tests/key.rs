@@ -551,7 +551,7 @@ const GLOBALS: &[(&str, &str, &str, Class)] = &[
     (
         "emit/lower.rs",
         "ping_pong_exchange_enabled",
-        "ENABLED",
+        "SETTING",
         EnvCache("LARP_PINGPONG_EXCHANGE"),
     ),
     (
