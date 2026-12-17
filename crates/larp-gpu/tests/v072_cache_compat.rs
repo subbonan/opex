@@ -1,5 +1,5 @@
 //! Release guard derived from v0.7.2 (eeb86ae). Build with release DXC 1.8.2502.11
-//! and LF sidecars. Opex changes three compute replacements, including both
+//! and LF sidecars. Opex changes four compute replacements, including both
 //! optimization levels of the tiled shadow pass.
 //! Set VODKA_SHADER_REPLACE_DIR to check a staged package instead of the build tree.
 //! Before building, use `-- --skip shipped_replacements` to check just the source invariants.
@@ -222,7 +222,7 @@ fn replacement_inputs() {
             section(build, "fn compile(", "fn stage_replacements(").to_owned(),
             section(build, "fn replacements()", "compile_pending(jobs,").to_owned(),
         ]),
-        "48af0ae613597d0457f95f2c1d7300312638f303ab6535fcccaae84670a60f14",
+        "c9901f5f15e47cc802f9724720944894d8403d144c4fabefc3ea1e439e429b9b",
     );
 }
 
@@ -328,7 +328,7 @@ fn shipped_replacements() {
     }
 }
 
-// From the published vodka-win64.zip (SHA-256
+// Opex checksums derived from the published vodka-win64.zip (SHA-256
 // 1409b689d96a380bb0b36298226e581eb538212732ccae8a753325f211e23760).
 const SHA256SUMS: &str = "\
 29a9b3b7e9771f6f13161212b82cc83ec6afad7132f9e17a9f675b0e4d6799e3  002e93a6cc2aa355.compute.dxil
@@ -459,7 +459,7 @@ cf1cfaa12817a72745b6da9133ce4c9983caee0b6b2287b8aa0ac7ced54411dc  b0f711280e2980
 0aa7f0d41606b890fbffff0aab3ec777b89dc6228468d9c2601b32fa1553a8e3  b1317a69b11072be.compute.dxil
 c037f432833e5b56213caa3a5fa0e89e3aeee68d1915068bac708c524b473137  b1e1f8b58b12a8bb.compute.dxil
 59f7c3690e7f50a83e608c39038f4410b8fba6a11ae1dc55f973a86b1d4f22c9  b1e1f8b58b12a8bb.compute.views
-6ef6a2abfaaa9de4b3ab5044cc8d1fdc6829ebaee6ecfd4d8349aedd02a19bce  b1eb5db361c10621.compute.dxil
+f86b5e84eeaf263166fc67732f7de4b4ca68b846b6c646ecb6a5dc44b37d53e3  b1eb5db361c10621.compute.dxil
 8e30f415df2283d1e7761b907550ae9ff6db27ef09cb12a4aad8d222076cd84d  b58eb3ca6ee46427.compute.dxil
 a68d650b56dc0c9e07602d5956bf2a01d938e40254231dc3771727634b3d08e0  b58eb3ca6ee46427.compute.views
 bb6a0c16ec509927230f369ec1357d452dab06bb41c6f2221254439ea72e460e  b8f3f7979d6bbc50.compute.dxil
