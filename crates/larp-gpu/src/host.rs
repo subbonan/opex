@@ -3263,9 +3263,15 @@ const GPU_TWIN_SYNCED: u8 = 3;
 const MOST_PENDING_CLOSES: usize = 64;
 static PENDING_CLOSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+fn should_defer_close(defer: Option<&str>, async_close: bool) -> bool {
+    defer.map_or(async_close, |v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+}
+
 fn defer_close() -> bool {
     static DEFER: OnceLock<bool> = OnceLock::new();
-    *DEFER.get_or_init(|| default_enabled("LARP_DEFER_CLOSE"))
+    *DEFER.get_or_init(|| {
+        should_defer_close(std::env::var("LARP_DEFER_CLOSE").ok().as_deref(), closing::requested())
+    })
 }
 
 // A parked list stays appendable until the submitter has recorded its last
@@ -3411,11 +3417,15 @@ mod closing {
         unsafe { list.Close() }.err().map_or(0, |e| e.code().0)
     }
 
+    pub(super) fn requested() -> bool {
+        std::env::var("LARP_ASYNC_CLOSE").is_ok_and(|v| v.trim() == "1")
+    }
+
     fn closer() -> Option<&'static Closer<ID3D12GraphicsCommandList>> {
         static CLOSER: OnceLock<Option<Arc<Closer<ID3D12GraphicsCommandList>>>> = OnceLock::new();
         CLOSER.get_or_init(|| {
             // Opt-in until matched route benchmarks and the visual gate confirm it.
-            let on = std::env::var("LARP_ASYNC_CLOSE").is_ok_and(|v| v.trim() == "1");
+            let on = requested();
             tracing::info!(on, "perf: async command-list close worker (LARP_ASYNC_CLOSE)");
             if !on {
                 return None;
@@ -14060,10 +14070,9 @@ impl HostList {
         self.close_native();
     }
 
-    /// Finish the title's recording work on its worker. Keep a bounded
-    /// number of native lists available to the submitter for maintenance
-    /// appended after the title's final command unless `LARP_DEFER_CLOSE=0`
-    /// forces eager worker close.
+    /// Close on the recording worker by default. Keep a bounded number
+    /// appendable for submitter maintenance when deferred or asynchronous
+    /// close is requested. Explicit LARP_DEFER_CLOSE=0 forces eager close.
     pub(crate) fn close_title(&self) {
         self.prepare_close();
         let can_park = defer_close() && self.gpu_work.load(Ordering::Relaxed) >= GPU_COMMANDS && late() && !dred_on();
@@ -20997,6 +21006,20 @@ mod target_views_and_card_before_tests {
 mod lazy_touch_and_submit_tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn eager_close_preserves_deferred_and_async_overrides() {
+        assert!(!should_defer_close(None, false));
+        assert!(should_defer_close(None, true));
+        for asynchronous in [false, true] {
+            for off in ["0", "false", "off", "no"] {
+                assert!(!should_defer_close(Some(off), asynchronous));
+            }
+            for on in ["1", "true", " ON ", "yes"] {
+                assert!(should_defer_close(Some(on), asynchronous));
+            }
+        }
+    }
 
     #[test]
     fn completed_leases_detach_once_and_leave_in_flight_entries() {

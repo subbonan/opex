@@ -131,6 +131,8 @@ struct Recorded {
     compute: bool,
     closed: bool,
     taken: bool,
+    // take_payload swapped in a cleared state, untouched since.
+    fresh_state: bool,
     worked: bool,
     syncs: u32,
 }
@@ -204,6 +206,7 @@ pub(crate) fn tables_done(lists: &[This]) {
         let mut list = locked_recording(this);
         if !waits_in(&list) {
             list.state.tables_done();
+            list.fresh_state = false;
         }
     }
 }
@@ -277,6 +280,7 @@ pub(super) fn release_back(this: This) {
         // were settled and closed at each cut, the tail at title close.
         if !list.taken {
             list.state.tables_done();
+            list.fresh_state = false;
         }
         host = list.host.take();
         if !list.taken && list.closed && list.state.heap_pass_owed == 0 {
@@ -894,6 +898,7 @@ impl Recorded {
     }
 
     fn take_payload(&mut self) -> (Vec<Vec<u8>>, crate::draw::State) {
+        self.fresh_state = true;
         (std::mem::take(&mut self.uploads), std::mem::replace(&mut self.state, spare_state()))
     }
 }
@@ -1134,7 +1139,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     // Every submission of the list has run (submissions are waited for).
     // The parts of a recording that was cut and never submitted go with it
     // (a submission takes the parts it runs).
-    {
+    let (fresh_host, fresh_state) = {
         // SAFETY: the title passes one of our lists, and neither records
         // into it nor submits it during its reset.
         let list = unsafe { recording(this) };
@@ -1142,17 +1147,29 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         list.earlier.clear();
         list.gate.clear();
         list.closed = false;
-        if list.host.is_none() {
+        let fresh_host = list.host.is_none();
+        if fresh_host {
             list.host = spare_list(list.compute).map(HostLease::new);
         }
         list.taken = false;
         list.worked = false;
         list.syncs = 0;
-    }
+        (fresh_host, std::mem::take(&mut list.fresh_state))
+    };
     with_state(this, |host, state| {
-        host.reset();
+        // spare_list only returns closed, released lists or new closed lists.
+        // Existing recordings must still join pending closes and clear.
+        if fresh_host {
+            host.open();
+        } else {
+            host.reset();
+        }
         crate::cardzones::own(host, crate::cardzones::START);
-        state.reset(pipeline);
+        if fresh_state {
+            state.reset_clean(pipeline);
+        } else {
+            state.reset(pipeline);
+        }
     });
     S_OK
 }

@@ -1408,9 +1408,9 @@ fn write_words_in_table(handle: u64, i: u32, generation: u32, carried: Option<[u
 /// A reader reads the stripe's word, the record, and the word again, and
 /// keeps what it read only if no write was under way and none finished
 /// meanwhile; else it reads again. The reader pays two loads and takes no
-/// lock; writers in a stripe count with no lock either, and the stripes
-/// are a line of memory each, so writers of slots apart do not share one
-/// (slots in a row lie in stripes in a row).
+/// lock. Pack eight independent counters per cache line so a batched read
+/// of adjacent slots touches only a few lines. Writers may share a cache
+/// line, but the per-stripe writer and wake-up protocol stays unchanged.
 ///
 /// The title's own stores into records are not counted: the pool's push
 /// of a freed slot (`crate::slotfree`) stores one word, the free list's
@@ -1420,13 +1420,13 @@ fn write_words_in_table(handle: u64, i: u32, generation: u32, carried: Option<[u
 /// generation, as one aligned 16-byte load ([`read_words`]), which the
 /// processors with AVX the title needs carry out whole; against those
 /// stores it reads the record before or after, never a mix.
-#[repr(align(128))]
-struct Stripe(std::sync::atomic::AtomicU64);
+#[repr(C, align(128))]
+struct Stripes([std::sync::atomic::AtomicU64; STRIPES]);
 // A 64-slot stride made unrelated descriptors 2 KiB apart contend on
 // the same writer. Mix in the page of slots too, so equal offsets in
 // different heaps do not systematically collide.
 const STRIPES: usize = 4096;
-static STRIPE: [Stripe; STRIPES] = [const { Stripe(std::sync::atomic::AtomicU64::new(0)) }; STRIPES];
+static STRIPE: Stripes = Stripes([const { std::sync::atomic::AtomicU64::new(0) }; STRIPES]);
 // Low 16 bits count writers. Bit 16 asks the last writer to wake all
 // parked readers. Higher bits advance on each completed write.
 const STRIPE_PARKED: u64 = 1 << 16;
@@ -1436,7 +1436,7 @@ const STRIPE_DONE: u64 = STRIPE_PARKED << 1;
 /// The stripe of the record at `handle`: by its 32-byte slot.
 fn stripe(handle: u64) -> &'static std::sync::atomic::AtomicU64 {
     let slot = (handle >> 5) as usize;
-    &STRIPE[(slot ^ (slot >> 12) ^ (slot >> 24)) % STRIPES].0
+    &STRIPE.0[(slot ^ (slot >> 12) ^ (slot >> 24)) % STRIPES]
 }
 
 /// A write of the record at a handle under way ([`writing`]).
@@ -1910,7 +1910,7 @@ fn read_records_batch<T>(
     use std::sync::atomic::Ordering;
     const CHUNK: usize = 32;
     debug_assert_eq!(entries.len(), out.len());
-    let mut pending = [(0, &STRIPE[0].0, 0); CHUNK];
+    let mut pending = [(0, &STRIPE.0[0], 0); CHUNK];
     for (entries, out) in entries.chunks(CHUNK).zip(out.chunks_mut(CHUNK)) {
         let batch = &mut pending[..entries.len()];
         for (slot, entry) in batch.iter_mut().zip(entries) {
@@ -2548,6 +2548,15 @@ mod placed_view_tests {
                 }
             }
         });
+    }
+
+    #[test]
+    fn adjacent_slot_counters_are_distinct_and_packed() {
+        let addresses = (0..32).map(|i| std::ptr::from_ref(stripe(0x7a5a_0001_0000 + 32 * i)) as usize);
+        let counts: std::collections::HashSet<_> = addresses.clone().collect();
+        let lines: std::collections::HashSet<_> = addresses.map(|a| a / 64).collect();
+        assert_eq!(counts.len(), 32);
+        assert!(lines.len() <= 5);
     }
 
     #[test]
