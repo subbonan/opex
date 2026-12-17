@@ -143,16 +143,24 @@ fn recover_for(base: usize, fault: &EXCEPTION_RECORD, ctx: &mut CONTEXT) -> bool
 }
 
 #[cfg(test)]
+#[path = "../../../tests/support/title_image.rs"]
+mod title_image;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn recovers_only_the_captured_parachute_call() {
         let offset = DISPATCH_RVA - FAULT_RVA;
-        let mut image = vec![0u8; offset + DISPATCH_CODE.len()];
+        let fixture = title_image::Image::new(FAULT_RVA..DISPATCH_RVA + DISPATCH_CODE.len());
+        let base = fixture.base();
+        // SAFETY: the fixture owns this entire committed span until the test ends.
+        let image = unsafe {
+            std::slice::from_raw_parts_mut((base + FAULT_RVA) as *mut u8, offset + DISPATCH_CODE.len())
+        };
         image[..FAULT_CODE.len()].copy_from_slice(&FAULT_CODE);
         image[offset..].copy_from_slice(&DISPATCH_CODE);
-        let base = image.as_ptr() as usize - FAULT_RVA;
         assert!(!enable_parachute_guard("other image", base));
         assert!(!enable_parachute_guard(TITLE_HASH, usize::MAX));
         assert!(matches_image(base));
