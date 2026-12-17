@@ -1171,9 +1171,9 @@ mod tests {
 
         // Back just the span between the first and last fixed RVAs. Keep the
         // installed SITE and process-wide settings untouched during tests.
-        let mut image = vec![0u64; (INTERP - RAIN_FX_OVERRIDE) / 8 + 1];
+        let image = crate::title_image::Image::new(RAIN_FX_OVERRIDE..INTERP + 8);
         let site = Site {
-            base: image.as_mut_ptr() as usize - RAIN_FX_OVERRIDE,
+            base: image.base(),
             globals: WeatherGlobals {
                 on_mission_flag: RAIN_FX_OVERRIDE + 4,
                 atmos_preset_mgr_ptr: RAIN_FX_OVERRIDE + 8,

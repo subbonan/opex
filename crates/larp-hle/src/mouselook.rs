@@ -1845,8 +1845,12 @@ mod tests {
         use std::cell::Cell;
         // Only the span of image globals the screen check reads. The HUD
         // table, vtable and components are local to this test.
-        let data = vec![Cell::new(0u8); MENU_PAUSE + 1 - SYS_PAUSE];
-        let base = data.as_ptr() as usize - SYS_PAUSE;
+        let image = crate::title_image::Image::new(SYS_PAUSE..MENU_PAUSE + 1);
+        let base = image.base();
+        // SAFETY: this test owns the committed span through the last screen check.
+        let data = unsafe {
+            std::slice::from_raw_parts((base + SYS_PAUSE) as *const Cell<u8>, MENU_PAUSE + 1 - SYS_PAUSE)
+        };
         let mut vtable = [0u64; 6];
         vtable[5] = (base + HUD_STD_STATE_VFN) as u64;
         let components: [[Cell<u64>; 8]; 3] = Default::default();

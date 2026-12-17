@@ -1,4 +1,6 @@
-//! Release guard for v0.7.2 (eeb86ae). Run after building larp with the release DXC.
+//! Release guard derived from v0.7.2 (eeb86ae). Build with release DXC 1.8.2502.11
+//! and LF sidecars. Opex changes three compute replacements, including both
+//! optimization levels of the tiled shadow pass.
 //! Set VODKA_SHADER_REPLACE_DIR to check a staged package instead of the build tree.
 //! Before building, use `-- --skip shipped_replacements` to check just the source invariants.
 //! A new executable still changes the manifest identity. These checks guard the
@@ -356,7 +358,7 @@ de73eaa758fad2c0e4a55e0d39a3d5f29932c0fc0d3899e7a1b2feaba2c36670  1250dc0656b3c0
 8f2e21a8c094e5fb2a80f25f538eded5e589eb4e798fa453226d5fcac74d69dd  136986812880cead.compute.dxil
 b55732c13a2772c315a1decba02280781c14af5360dac84f93b36d71ef6c0526  17829ac71aab4e8d.compute.dxil
 755be56bd17ca178df03d5068a82e7f871e97553f6c9e0f93ed046d3606bcaa4  17829ac71aab4e8d.compute.views
-652504ef701942416cff57600051c4ef5a1f6b7844e6e943c99dee7b275dc9e0  191ecaed66eea3b1.compute.dxil
+fd853815b8557f0893dac105130fd7c9a747e483ab4d7d53b196a2535aac802a  191ecaed66eea3b1.compute.dxil
 390ffec10220d516bfd2aa332ad335ef0f5f6582a26103cc7ea283abb41088c7  1aa247ed3653b616.compute.dxil
 a2ac4f6301fcc7590c01706e127de36e83e2cbe91638c5fa0552542bca62bef4  1f1fbd86759b3da2.compute.dxil
 4f354d92a23c340425ea2bb92f013ed7783b382e183f2cb3b1280eec5463ff5a  221925bf9ed4e06e.compute.dxil
@@ -374,7 +376,7 @@ b6278e47bf62a41455afea4ff537355986365a4b1d62f0801f4f44d2ce79db51  2dc364df5d3278
 a0b703a22cffc14320370c9734d17ebc6bd09a63d04b7aab3e5c9a555c6b1da5  32ed072b9f845048.compute.dxil
 fd77e535ebd0d5b9ff4979196d2648489921e3d2dfe803ebb327f0327de49d71  32ed072b9f845048.compute.views
 263fe8a1076c8d02e4884568126f944bfd40fb252230d5fa1d3b25fc730a74e5  34fb51b8a0312e82.compute.cbvs
-8b5727a4db0e9b16fe21ac8071394ebedeb535be5e9c587fd88509c0c946bfd8  34fb51b8a0312e82.compute.dxil
+54b668716b338a2725b90a6f72836006ad54f88ee6b0ee0470ff369117b0b220  34fb51b8a0312e82.compute.dxil
 588c9d502849876853d5342914ab70ed92d6b79eadc9757433ea4cc6d158b8e6  34fb51b8a0312e82.compute.srvs
 a4bf2c4862347108f0b6d3149dfb6c23be10d8b5634a5b20383949e820c53307  34fb51b8a0312e82.compute.tsrvs
 791a1e13ffb5dc1779fd1480c9444c4b10ea13feec9fbbf81265b21c74c3cdcc  34fb51b8a0312e82.compute.tuavs
@@ -424,7 +426,7 @@ ff9e5c562d38e404780e46b3da5757695d3939524f32087eaba5875f23a824f7  881646f629ed5b
 a81f22f176a967040b0cf3218035a6033b7d8bd52f5312cb840a65e0a6623426  8e5d070d8d4793ea.compute.views
 d867a1c8bc04ab99a2eeafd1fd5eeb189460da7b20a8ab70b676d085edd412fa  926c46bab3b86bd6.compute.dxil
 07aa70956a08631f1ce8e2aa4c8352ee5bfb309f9b818f29bbf1ac5cd010a481  940c2635dc1312f4.compute.cbvs
-6fa8c43a0c3368fd4189d8e6414b7e21e73775457285fb5d037b714acaa9cef1  940c2635dc1312f4.compute.dxil
+2550ddb063a28b7c5f22a214857c8ef7f854c1166fc9f389cf6bd05960241d8c  940c2635dc1312f4.compute.dxil
 4c37b06ab9fbcfd276dd1d231f4faf84997cb55a5f8384b83c6672dc1a092335  940c2635dc1312f4.compute.srvs
 67fa050f4c5b80605847cb8bf75989ae891544a183954f973f3f8874d55bd1b6  940c2635dc1312f4.compute.tsrvs
 feac2e1a39a8ffdb4d10c533a45143e5dd6925b659978bb669379ed3e47e564a  940c2635dc1312f4.compute.tuavs
@@ -511,4 +513,4 @@ ac53950bf1fa8f2f7808de8923e794b0f57d9afee22e78c75c59e91b81a1877b  f656e96a62bb11
 bd80b02ebb430507d2e48411f2ffac5aadf8275dbed9c41a9017690730448902  fb515ca95d694c18.compute.views
 709660f7e5ae36dd14028c3a200ecf4ff57af608eb63eebdfa9775f5e19b1fe3  ffd9788ba9fec033.compute.dxil
 b062bcbae0784633e844c091168ccc1a0abd39a49ced1e243ce3b8761eae179e  ffd9788ba9fec033.compute.views
-6cc5bd57d9a5496af2ba30ad24c15c677db0eb38d503fb1c52f082831f5d9f0c  nvidia-od/191ecaed66eea3b1.compute.dxil";
+c403944e9ecbb369e82278df30ae4d4ae04a391036320c4abd47fcf799d562d8  nvidia-od/191ecaed66eea3b1.compute.dxil";

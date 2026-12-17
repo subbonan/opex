@@ -21,6 +21,10 @@ mod shader_manifest;
 mod translate;
 mod weather;
 
+#[cfg(test)]
+#[path = "../../../tests/support/title_image.rs"]
+mod title_image;
+
 use std::path::PathBuf;
 
 use anyhow::Result;
@@ -72,10 +76,13 @@ fn tune_allocator() {
     }
 }
 
-/// The build's identity (`build.rs` `build_id`), kept in the executable as
-/// `VODKA-BUILD-ID:<id>;` for the release script to check and logged at start.
+/// Logged at startup and searchable in the executable without running it.
 #[used]
-static BUILD_ID: &str = concat!("VODKA-BUILD-ID:", env!("VODKA_BUILD_ID"), ";");
+static BUILD_ID: &str = concat!("OPEX-BUILD-ID:v3.2-", env!("VODKA_BUILD_ID"), ";");
+
+/// The launcher and release tools still check the original unversioned ID.
+#[used]
+static RELEASE_ID: &str = concat!("VODKA-BUILD-ID:", env!("VODKA_BUILD_ID"), ";");
 
 #[derive(Parser)]
 #[command(
@@ -305,6 +312,7 @@ fn main() -> Result<()> {
         target_feature = "cmpxchg16b",
     ))]
     std::hint::black_box("VODKA-CPU:x86-64-v3;");
+    std::hint::black_box(RELEASE_ID);
     // Logs the whole marker so link-time optimisation cannot drop its text.
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
@@ -444,6 +452,14 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
 mod tests {
     use super::*;
     use clap::error::ErrorKind;
+
+    #[test]
+    fn build_stamp_has_one_version_prefix_and_keeps_the_release_id() {
+        let id = env!("VODKA_BUILD_ID");
+        assert!(!id.starts_with("v3.2-"));
+        assert_eq!(BUILD_ID, format!("OPEX-BUILD-ID:v3.2-{id};"));
+        assert_eq!(RELEASE_ID, format!("VODKA-BUILD-ID:{id};"));
+    }
 
     #[test]
     fn digest_flags_are_paired() {
