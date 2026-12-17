@@ -1699,11 +1699,7 @@ fn prior_quads() -> &'static HashSet<String> {
 // Whiskey v0.1.1 (@frizzynero) identified these exact stage pairs and
 // the 8755... mesh. The other mesh blocked a local first draw at zero RTs.
 // A material using the same mesh is a different candidate.
-fn cut_pair(a: (&str, &str), b: (&str, &str)) -> bool {
-    let (first, pixel) = match (a, b) {
-        (stage, ("pixel", ps)) | (("pixel", ps), stage) => (stage, ps),
-        _ => return false,
-    };
+fn cut_pair(first: (&str, &str), pixel: &str) -> bool {
     matches!((first, pixel),
         // Three open-world first-use stalls (625-1286 ms). Ten recorded
         // state combinations. Use the exact pair, never all materials of a mesh.
@@ -1729,18 +1725,91 @@ fn cut_pair(a: (&str, &str), b: (&str, &str)) -> bool {
     )
 }
 
-/// Leave room for the observed mesh even when many material states are
-/// listed first. Apply the same limits before resolving and at admission.
+// First-use stalls >= 150 ms in city traces. Match the state key as
+// well as the stages: each gradient mask alone has 102 recorded variants.
+// The remaining entries are zero-target cascade, position and depth passes.
+fn city_keys(first: (&str, &str), pixel: Option<&str>) -> &'static [&'static str] {
+    match (first, pixel) {
+        (("vertex", "eed495d3fef07892"), Some("f5f77cbc502a981a")) => &["bd2b3d5139d9964e9b2c02ffc2a90e08"],
+        (("vertex", "3cbf9d0ff906c983"), Some("b424d979b3c665e4")) => &["b80ee81598a90e7654fbcf69a71f546a"],
+        (("mesh", "09dcdb586493777a"), None) => &["941229018d54dd7f58b7cc42634a2a0e"],
+        (("mesh", "75ca820c7d95b359"), None) => &["4d3a7214eaa8d91f64e72fc11ca25009"],
+        (("mesh", "7eefb872d56bb1d8"), Some("8c5512c9589ff899")) => &["864e45f54a2993c1600e8a3003b589b3"],
+        (("mesh", "8228bad3c320157c"), None) => &["edaf34fdf515406a997e812a39951042"],
+        (("mesh", "f1c7c3ca19aeaea6"), None) => &["494fc408c2da125a234329653f57b143"],
+        (("mesh", "756ab2d3c51c9727"), Some("c960b7ef284eae25")) => &["c10ffb9ff207437df702da29bc6a2b87"],
+        (("mesh", "a663584ca5993a5d"), None) => &["3c3e8424b4889447dc1c0a32fb4f4565", "fe960a87016c8c002e8bfab31ffbf108"],
+        (("mesh", "cc7a574bbc3fdc92"), None) => &["7e8e0a333ebd8dde954362a5ee8a13f4", "7d7fa951a85911a6ec7bcc376118542c"],
+        (("mesh", "0d7e887924299d48"), None) => &["4c023e89ad96317cab83ff15a01eae96", "ce96c9417d39f7e19bcf7d2ca0a44dbc"],
+        (("mesh", "51ac2cddc9a90c46"), None) => &["cc4e56def594304e18d07f412ae4f86e"],
+        (("mesh", "d9abe24ad7bfe920"), Some("08df93b8bb4fc19a")) => &["7e25397c02119829b5975fe9038c8349"],
+        (("mesh", "a1d8e7d4554b5a47"), None) => &["ce59e0e4a272be010375c8cf3470ff5c"],
+        (("mesh", "fc1a48e0a465967c"), Some("3084ebdc38f9b9ec")) => &["20b0bdc31956e0ce5f4ab4f6d2854b1a"],
+        (("mesh", "31c6eff3a81e08d9"), Some("59896277ae8f8dac")) => &["e13cc399f0a69fa80db3a09243ed2c60"],
+        (("mesh", "bed240fea00159ff"), Some("bff8660bf8e29c26")) => &["804d1a0f005cf4d5f29e4fe5f2375fa3"],
+        (("mesh", "729ea9289216b46a"), Some("87e98c1792634956")) => &["af63fd3cdb97de51c4ea0f73d7df1f2c"],
+        (("mesh", "7d2d2a90a1d31ca0"), Some("1af9d3c9bcce5b9d")) => &["39948349b613caacc0daeaf41d7872bf"],
+        (("mesh", "1dec828f0954b4dd"), None) => &["3e0bf465c8ab52d3b4a1baeee79495bf"],
+        (("mesh", "0689ff63c4110813"), Some("3084ebdc38f9b9ec")) => &["ca1d924a8cc62c9f0680bd35a125e2e4"],
+        (("mesh", "3d8783a44ba8d08e"), None) => &["1a3e47f2c1b0d06914e1f085d8e24b30"],
+        (("mesh", "42dabf8f9e4a63a7"), Some("603bd461af1e4b8b")) => &["67099ac3f6745473480f902b9d185f2a", "a8eacb0062fcbfa85d5be094260b6c69"],
+        (("mesh", "1ac06b126e55082b"), Some("d91190df1426cc9c")) => &["198fb05248062a2c37703156afdb67fc"],
+        (("mesh", "d29d851ed71f430b"), None) => &["2854a78af67873530cc996f1f98c0cb3", "f938f8a13a1fb0a7e0e19d733a3ae18d"],
+        (("mesh", "5260b6800f37e4ba"), None) => &["5626cb4a1f999dd5cc17ab53748ad84a"],
+        (("mesh", "612e7f2f39c4feb5"), None) => &["72ddca709596e627c415baccc81c525c"],
+        (("mesh", "446ac9d6b8615280"), Some("7b1d07974922601b")) => &["fd63278e4043e5a84d8e152820c6943b"],
+        (("vertex", "35574927c503c9f4"), None) => &["7c9235b93e146c660cdd61228d993374"],
+        (("mesh", "856f685d7c6e8221"), Some("d6c4a7e8da68e17b")) => &["55ace32453fc3705ed55a928efb10f2f"],
+        (("mesh", "f9bfd1f9b9040289"), Some("bb3574172185706a")) => &["5928511bb44dfea1d96c66957ebd5f71"],
+        (("mesh", "7ac6cb0a0e32157f"), None) => &["a2a07e40a7655a9bb814b96a5b61e9e6"],
+        (("mesh", "800551ed463a1ea2"), Some("f04fe5803aac247d")) => &["a4d4a4898045b199919c8eb10c1e0800"],
+        (("mesh", "99f5de5ca3f68845"), Some("b77b4d5ca1647d1c")) => &["d2b0feaaebb15a5657a0827fa2815e52", "af649dbb877ad28b3b77beb0d64306f2"],
+        (("mesh", "c6a4662a3f8e5430"), None) => &["4ba70287b29ff2c93a88f81d54fb6ce8"],
+        (("mesh", "377b1b521f53dee9"), Some("aa0f728a4bcb972e")) => &["ff9fa02ab714006cb2c8f65e6efa0e50"],
+        (("mesh", "51536875960f1836"), None) => &["8dc9cc4226b81e9b948f10a063ec27ec"],
+        (("mesh", "b0ef205a4afc4ca7"), None) => &["d58d8775c299bbfa94aa362c88bf6a91"],
+        (("mesh", "77492131325fd00e"), Some("d8cc43a2f177cddc")) => &["498f9896fc61a10189333749cd8c207c"],
+        (("mesh", "446ac9d6b8615280"), Some("bacda43ff806667b")) => &["c70846eaf9800222a855fb697e472bd5"],
+        (("mesh", "31613f728a8d1b31"), Some("b8393e1e974bf8a0")) => &["c0eb43a7d3aa94bf0780245cc90b2853"],
+        (("mesh", "2cbda451a35c5306"), Some("6cd8843e64e7e16f")) => &["10199eec0965590cb71d34fc058c4b13"],
+        (("mesh", "0b07acf29ee4d693"), Some("983689ede6631d57")) => &["7a5aa4f639b33513a027ef5ac35bc776"],
+        (("mesh", "f491dc87952bf6b4"), None) => &["ff16511219095dd434942aded39ddb50"],
+        (("mesh", "58682083db0ac139"), Some("b294f47ed90509d4")) => &["4dabd006addbc2d9c98cd3b169895086"],
+        (("mesh", "b50b16e1625c6686"), None) => &["ee2e06c5533d723a7939095c80d664d9"],
+        (("mesh", "31613f728a8d1b31"), Some("0f48a5ffcdc36d9a")) => &["3d87cd48a815f4789d647754e874326b"],
+        (("mesh", "d87a84bab7473ac6"), None) => &["89f8c228ce8d088dd8772847df20de6a"],
+        (("mesh", "3440119eace20eaa"), None) => &["bf17f503e6c7e1a3d05469207f5eedd6", "268664f86e59038399630f7090e41f18"],
+        (("mesh", "3f31a57f87327a7b"), Some("835dc49598321fb7")) => &["4e2a25f4cd1332dac422881f9b5c8e97"],
+        (("mesh", "cdac4401f8972990"), None) => &["77d1f716d0ea32a649576dd8b2713c7d"],
+        _ => &[],
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cut {
+    Transition(usize),
+    City,
+}
+
+/// Keep the reserved transition slots independent of city list order.
+/// Only compute a state key for stages seen in the traces.
 fn cut_limit<'a>(
     mut stages: impl Iterator<Item = (&'a str, &'a str)>,
     zero_targets: impl Fn() -> bool,
-) -> usize {
-    match (stages.next(), stages.next(), stages.next()) {
-        (Some(("mesh", "308fb94acd6bff45")), None, None) if zero_targets() => CUT_LIMIT,
-        (Some(("mesh", "87558b78c7580ac2")), None, None) if zero_targets() => CUT_LIMIT - 8,
-        (Some(a), Some(b), None) if cut_pair(a, b) => CUT_LIMIT - 8,
-        _ => 0,
+    matches_key: impl FnOnce(&[&str]) -> bool,
+) -> Option<Cut> {
+    let (first, pixel) = match (stages.next(), stages.next(), stages.next()) {
+        (Some(("mesh", "308fb94acd6bff45")), None, None) => return zero_targets().then_some(Cut::Transition(CUT_LIMIT)),
+        (Some(("mesh", "87558b78c7580ac2")), None, None) => return zero_targets().then_some(Cut::Transition(CUT_LIMIT - 8)),
+        (Some(stage), None, None) => (stage, None),
+        (Some(stage), Some(("pixel", ps)), None) | (Some(("pixel", ps)), Some(stage), None) => (stage, Some(ps)),
+        _ => return None,
+    };
+    if pixel.is_some_and(|ps| cut_pair(first, ps)) {
+        return Some(Cut::Transition(CUT_LIMIT - 8));
     }
+    let keys = city_keys(first, pixel);
+    (!keys.is_empty() && matches_key(keys)).then_some(Cut::City)
 }
 
 // Keep the two experiments independent and opt-in. The old drawn-only,
@@ -1768,8 +1837,26 @@ fn predictions() -> Predictions {
 // Per process, base PSOs only. Avoid the much broader 1,536-sibling
 // working set and never manufacture quad history from a prediction.
 const CUT_LIMIT: usize = 64;
+const CITY_LIMIT: usize = 64;
 const SIBLING_LIMIT: usize = 128;
-static CUTS: AtomicUsize = AtomicUsize::new(0);
+#[derive(Default)]
+struct CutCounts {
+    transitions: AtomicUsize,
+    city: AtomicUsize,
+}
+
+impl CutCounts {
+    fn reserve(&self, cut: Cut) -> Option<&AtomicUsize> {
+        let (count, limit) = match cut {
+            Cut::Transition(limit) => (&self.transitions, limit),
+            Cut::City => (&self.city, CITY_LIMIT),
+        };
+        count.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < limit).then_some(n + 1)).ok()?;
+        Some(count)
+    }
+}
+
+static CUTS: CutCounts = CutCounts { transitions: AtomicUsize::new(0), city: AtomicUsize::new(0) };
 static PREDICTIONS_SKIPPED: AtomicU64 = AtomicU64::new(0);
 
 fn prediction_room(memory: Option<(u64, u64)>, card: Option<crate::cardmem::Figures>) -> bool {
@@ -1777,7 +1864,7 @@ fn prediction_room(memory: Option<(u64, u64)>, card: Option<crate::cardmem::Figu
         && card.is_some_and(|f| f.target().saturating_sub(f.used) >= f.reserve())
 }
 
-fn mark_prediction(p: &Pending, lazy: bool, cuts: bool, sibling: bool, count: &AtomicUsize) {
+fn mark_prediction(p: &Pending, lazy: bool, cuts: bool, sibling: bool, counts: &CutCounts) {
     if p.computes() || p.base.is_some() {
         return;
     }
@@ -1785,24 +1872,27 @@ fn mark_prediction(p: &Pending, lazy: bool, cuts: bool, sibling: bool, count: &A
     if tier == TIER_DRAWN || tier == TIER_PREDICTED || (!lazy && tier == TIER_NO_DEPTH_SHADOW) {
         return;
     }
-    let limit = if cuts {
+    let cut = if cuts {
         cut_limit(
             p.shaders.iter().map(|s| (s.stage, s.hash.as_str())),
             || p.graphics.as_ref().is_none_or(|g| g.targets.NumRenderTargets == 0),
+            |keys| keys.contains(&p.key()),
         )
     } else {
-        0
+        None
     };
-    if limit != 0 {
+    let reserved = if let Some(cut) = cut {
         // The list reader and the title may race to admit the same key.
-        if count.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < limit).then_some(n + 1)).is_err() {
+        let Some(count) = counts.reserve(cut) else { return };
+        Some(count)
+    } else {
+        if !sibling || !matches!(tier, TIER_NONE | TIER_NO_DEPTH_OTHER) {
             return;
         }
-    } else if !sibling || !matches!(tier, TIER_NONE | TIER_NO_DEPTH_OTHER) {
-        return;
-    }
+        None
+    };
     if p.preload_tier.compare_exchange(tier, TIER_PREDICTED, Ordering::Relaxed, Ordering::Relaxed).is_err()
-        && limit != 0
+        && let Some(count) = reserved
     {
         count.fetch_sub(1, Ordering::Relaxed);
     }
@@ -1881,7 +1971,7 @@ fn select_lazy(
     siblings: &HashSet<String>,
     predict_cuts: bool,
 ) {
-    let mut cuts = 0;
+    let cuts = CutCounts::default();
     list.retain(|record| {
         if record.shaders.is_empty() || matches!(record.shaders.as_slice(), [only] if only.0 == "compute") {
             return false;
@@ -1892,14 +1982,11 @@ fn select_lazy(
                 return true;
             }
         }
-        if predict_cuts && cuts < cut_limit(
+        predict_cuts && cut_limit(
             record.shaders.iter().map(|(stage, hash)| (*stage, hash.as_str())),
             || record.graphics().is_none_or(|g| g.targets.NumRenderTargets == 0),
-        ) {
-            cuts += 1;
-            return true;
-        }
-        false
+            |keys| keys.contains(&record.key().as_str()),
+        ).is_some_and(|cut| cuts.reserve(cut).is_some())
     });
 }
 
@@ -2196,7 +2283,8 @@ pub fn wait_until_all_made() {
         kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
         preload_ram_skipped = PRELOAD_RAM_SKIPPED.load(Ordering::Relaxed),
         kept_preloaded = KEPT_PRELOADED.load(Ordering::Relaxed),
-        cut_preloads = CUTS.load(Ordering::Relaxed),
+        cut_preloads = CUTS.transitions.load(Ordering::Relaxed),
+        city_preloads = CUTS.city.load(Ordering::Relaxed),
         predictions_skipped = PREDICTIONS_SKIPPED.load(Ordering::Relaxed),
         "pipelines: the title's render phases are built, it was held until every queued pipeline was made"
     );
@@ -4465,9 +4553,9 @@ mod tests {
         let other = ("mesh", "87558b78c7580ac2");
         let vertex = ("vertex", "0260409b066ffdbe");
         let pixel = ("pixel", "cf9264a021fd83a4");
-        let matches = |stages: &[(&str, &str)]| cut_limit(stages.iter().copied(), || true) > 0;
+        let matches = |stages: &[(&str, &str)]| cut_limit(stages.iter().copied(), || true, |_| false).is_some();
         assert!(matches(&[mesh]) && matches(&[other]));
-        assert_eq!(cut_limit([mesh].into_iter(), || false), 0);
+        assert_eq!(cut_limit([mesh].into_iter(), || false, |_| false), None);
         assert!(!matches(&[("vertex", mesh.1)]));
         assert!(!matches(&[mesh, pixel]));
         assert!(matches(&[vertex, pixel]) && matches(&[pixel, vertex]));
@@ -4477,12 +4565,49 @@ mod tests {
     }
 
     #[test]
+    fn city_predictions_require_observed_stages_and_state_and_have_their_own_cap() {
+        let counts = CutCounts::default();
+        counts.transitions.store(CUT_LIMIT, Ordering::Relaxed);
+        for (stage, hash, pixel, key) in [
+            ("mesh", "09dcdb586493777a", None, "941229018d54dd7f58b7cc42634a2a0e"),
+            ("mesh", "7eefb872d56bb1d8", Some("8c5512c9589ff899"), "864e45f54a2993c1600e8a3003b589b3"),
+            ("mesh", "d9abe24ad7bfe920", Some("08df93b8bb4fc19a"), "7e25397c02119829b5975fe9038c8349"),
+            ("vertex", "eed495d3fef07892", Some("f5f77cbc502a981a"), "bd2b3d5139d9964e9b2c02ffc2a90e08"),
+            ("vertex", "3cbf9d0ff906c983", Some("b424d979b3c665e4"), "b80ee81598a90e7654fbcf69a71f546a"),
+            ("mesh", "3440119eace20eaa", None, "bf17f503e6c7e1a3d05469207f5eedd6"),
+            ("mesh", "3440119eace20eaa", None, "268664f86e59038399630f7090e41f18"),
+            ("mesh", "3f31a57f87327a7b", Some("835dc49598321fb7"), "4e2a25f4cd1332dac422881f9b5c8e97"),
+            ("mesh", "cdac4401f8972990", None, "77d1f716d0ea32a649576dd8b2713c7d"),
+        ] {
+            let mut shaders = vec![test_shader(stage, hash)];
+            if let Some(ps) = pixel {
+                shaders.push(test_shader("pixel", ps));
+            }
+            let mut p = Pending::new(shaders, None);
+            mark_prediction(&p, true, true, false, &counts);
+            assert_ne!(p.preload_tier(), TIER_PREDICTED);
+            p.key = key.to_owned();
+            mark_prediction(&p, true, true, false, &counts);
+            mark_prediction(&p, true, true, false, &counts);
+            assert_eq!(p.preload_tier(), TIER_PREDICTED);
+        }
+        assert_eq!(counts.city.load(Ordering::Relaxed), 9);
+        for _ in 9..CITY_LIMIT {
+            assert!(counts.reserve(Cut::City).is_some());
+        }
+        assert!(counts.reserve(Cut::City).is_none());
+        let mixed = [("vertex", "eed495d3fef07892"), ("pixel", "b424d979b3c665e4")];
+        assert_eq!(cut_limit(mixed.into_iter(), || false, |_| true), None);
+    }
+
+    #[test]
     fn lazy_transition_uses_one_base_slot_and_preserves_draw_history() {
         let mesh = || Arc::new(Pending::new(
             vec![test_shader("mesh", "308fb94acd6bff45")],
             Some(Arc::new(GraphicsState::default())),
         ));
-        let count = AtomicUsize::new(CUT_LIMIT - 1);
+        let count = CutCounts::default();
+        count.transitions.store(CUT_LIMIT - 1, Ordering::Relaxed);
         let p = mesh();
         assert_eq!(p.preload_tier(), TIER_NO_DEPTH_SHADOW);
         assert!(!preload_on_creation(true, false, p.preload_tier()));
@@ -4494,17 +4619,17 @@ mod tests {
         assert_ne!(other.preload_tier(), TIER_PREDICTED);
         mark_prediction(&p, true, true, false, &count);
         mark_prediction(&p, true, true, false, &count);
-        assert_eq!(count.load(Ordering::Relaxed), CUT_LIMIT);
+        assert_eq!(count.transitions.load(Ordering::Relaxed), CUT_LIMIT);
         assert_eq!(p.preload_tier(), TIER_PREDICTED);
         assert!(preload_on_creation(true, false, p.preload_tier()));
         let excess = mesh();
         mark_prediction(&excess, true, true, false, &count);
         assert_ne!(excess.preload_tier(), TIER_PREDICTED);
         let quad = Pending::quad_of(&p);
-        mark_prediction(&quad, true, true, true, &AtomicUsize::new(0));
+        mark_prediction(&quad, true, true, true, &CutCounts::default());
         assert_eq!(quad.preload_tier(), TIER_NONE);
         p.mark_preload_drawn();
-        mark_prediction(&p, true, true, true, &AtomicUsize::new(0));
+        mark_prediction(&p, true, true, true, &CutCounts::default());
         assert_eq!(p.preload_tier(), TIER_DRAWN);
     }
 
@@ -4531,7 +4656,7 @@ mod tests {
     #[test]
     fn refused_sibling_remains_requestable_without_claiming_a_warm_blob() {
         let p = Arc::new(Pending::new(vec![test_shader("pixel", "0123456789abcdef")], None));
-        mark_prediction(&p, true, false, true, &AtomicUsize::new(0));
+        mark_prediction(&p, true, false, true, &CutCounts::default());
         let mut queue = Queue::new();
         assert_eq!(queue.push(&p, QUEUED), Some(true));
         assert_eq!(queue.preload_other.len(), 1);

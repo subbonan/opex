@@ -312,7 +312,11 @@ pub(crate) fn low_ram() -> bool {
 // one sample and stay lean until both commit and physical RAM recover.
 fn ram_pressure(previous: bool, headroom: Option<(u64, u64)>) -> bool {
     let Some((commit, physical)) = headroom else { return previous };
-    commit.min(physical) < if previous { 3 << 30 } else { 2 << 30 }
+    if previous {
+        commit <= 5 << 30 || physical < 3 << 30
+    } else {
+        commit < 4 << 30 || physical < 2 << 30
+    }
 }
 
 fn upload_spares(ram: bool, headroom: Option<(u64, u64)>, video: Option<[u64; 4]>, previous: usize) -> usize {
@@ -322,9 +326,9 @@ fn upload_spares(ram: bool, headroom: Option<(u64, u64)>, video: Option<[u64; 4]
     if !ram {
         return UPLOAD_LIMIT;
     }
-    // Match the pipeline workers' critical floor. A failed sample must
-    // not relax an existing critical limit.
-    headroom.map_or(previous.min(1), |(commit, physical)| usize::from(commit.min(physical) >= 1 << 30))
+    // Keep the physical RAM guard independent of the earlier commit guard.
+    // A failed sample must not relax an existing critical limit.
+    headroom.map_or(previous.min(1), |(commit, physical)| usize::from(commit >= 2560 << 20 && physical >= 1 << 30))
 }
 
 fn upload_growth_allowed() -> bool {
@@ -418,6 +422,17 @@ pub(crate) fn second() {
                 }
                 if !pressure {
                     break;
+                }
+            }
+        }
+    }
+    if limit == 0 {
+        // At critical pressure reclaim empty system heaps, including
+        // spares that went idle before this sample. Release outside locks.
+        for kind in [Kind::ReadBack, Kind::Shared] {
+            for slot in &mut pool(kind).heaps {
+                if slot.as_ref().is_some_and(Heap::empty) && let Some(heap) = slot.take() {
+                    retired.push((kind, heap));
                 }
             }
         }
@@ -671,6 +686,14 @@ fn retire_on_return(limit: usize, returned: usize, mut others: impl Iterator<Ite
     }
 }
 
+fn retire_empty(kind: Kind, retain: bool, limit: usize, heap: usize, mut others: impl Iterator<Item = usize>) -> Option<usize> {
+    match kind {
+        Kind::Upload if retain || limit < UPLOAD_LIMIT => retire_on_return(limit, heap, others),
+        Kind::ReadBack | Kind::Shared if limit == 0 => Some(heap),
+        _ => others.next().map(|_| heap),
+    }
+}
+
 /// A piece free again: joined with the free pieces beside it. A heap it
 /// leaves empty is released unless it is its kind's spare (module comment,
 /// "Heaps go back").
@@ -686,15 +709,10 @@ fn put_back(kind: Kind, heap: usize, at: u64, len: u64) {
         if kind.on_card() || kind == Kind::Upload {
             h.empty_since = Some(crate::host::now_ms());
         }
-        let mut others = pool.heaps.iter().enumerate().filter_map(|(i, h)| {
+        let others = pool.heaps.iter().enumerate().filter_map(|(i, h)| {
             (i != heap && h.as_ref().is_some_and(Heap::empty)).then_some(i)
         });
-        let limit = UPLOAD_SPARES.load(Ordering::Relaxed);
-        let retire = if kind == Kind::Upload && (retain || limit < UPLOAD_LIMIT) {
-            retire_on_return(limit, heap, others)
-        } else {
-            others.next().map(|_| heap)
-        };
+        let retire = retire_empty(kind, retain, UPLOAD_SPARES.load(Ordering::Relaxed), heap, others);
         retire.and_then(|i| pool.heaps[i].take())
     };
     // The pool lock is gone before either deferred or immediate destruction.
@@ -899,9 +917,21 @@ mod tests {
             }
             made
         };
-        for (free, expected) in [(gib, 1), (gib - 1, 20)] {
-            assert_eq!(allocations((free, 8 * gib)), expected);
-            assert_eq!(allocations((8 * gib, free)), expected);
+        assert_eq!(allocations((2560 << 20, 8 * gib)), 1);
+        assert_eq!(allocations(((2560 << 20) - 1, 8 * gib)), 20);
+        assert_eq!(allocations((8 * gib, gib)), 1);
+        assert_eq!(allocations((8 * gib, gib - 1)), 20);
+    }
+
+    #[test]
+    fn critical_pressure_releases_empty_system_heaps_on_return() {
+        for kind in [Kind::Upload, Kind::ReadBack, Kind::Shared] {
+            assert_eq!(retire_empty(kind, false, 0, 7, std::iter::empty()), Some(7));
+            assert_eq!(retire_empty(kind, true, 0, 7, std::iter::empty()), Some(7));
+            assert_eq!(retire_empty(kind, false, 1, 7, std::iter::empty()), None);
+        }
+        for kind in CARD_KINDS {
+            assert_eq!(retire_empty(kind, false, 0, 7, std::iter::empty()), None);
         }
     }
 
@@ -911,9 +941,11 @@ mod tests {
         for sample in [(gib, 8 * gib), (8 * gib, gib)] {
             assert!(ram_pressure(false, Some(sample)));
         }
-        assert!(!ram_pressure(false, Some((2 * gib, 2 * gib))));
-        assert!(ram_pressure(true, Some((3 * gib, 3 * gib - 1))));
-        assert!(!ram_pressure(true, Some((3 * gib, 3 * gib))));
+        assert!(ram_pressure(false, Some((4 * gib - 1, 8 * gib))));
+        assert!(!ram_pressure(false, Some((4 * gib, 2 * gib))));
+        assert!(ram_pressure(true, Some((5 * gib, 8 * gib))));
+        assert!(ram_pressure(true, Some((8 * gib, 3 * gib - 1))));
+        assert!(!ram_pressure(true, Some((5 * gib + 1, 3 * gib))));
         for previous in [true, false] {
             assert_eq!(ram_pressure(previous, None), previous);
         }
