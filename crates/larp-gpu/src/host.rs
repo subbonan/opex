@@ -2719,7 +2719,12 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
                 Err(_) => (None, "dxgi-failed"),
             }
         };
-        let policy = crate::vendor::init(desc.VendorId, desc.DeviceId, name, wave, || umd);
+        let mut o4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
+        let native_16bit = device
+            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS4, (&raw mut o4).cast(), size_of_val(&o4) as u32)
+            .is_ok()
+            && o4.Native16BitShaderOpsSupported.as_bool();
+        let policy = crate::vendor::init(desc.VendorId, desc.DeviceId, name, wave, native_16bit, || umd);
         let (driver_umd, release) = driver_labels(desc.VendorId, umd);
         tracing::info!(
             name = %name.replace(char::is_control, " "),

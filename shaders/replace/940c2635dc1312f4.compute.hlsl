@@ -181,30 +181,22 @@ struct SHBasis
 float3 eval_probe_sh(uint shBase, int probeIdx, SHBasis b)
 {
     uint elemOff = asuint(probeIdx) * 56u;
+    // Opex v3.1: incremental unpack+mad cuts live VGPRs from 27 floats to ~6 (bit-exact).
     uint4 u0 = shBuf.Load4(raw_off(shBase, elemOff));
     uint4 u1 = shBuf.Load4(raw_off(shBase, elemOff + 16u));
+    float3 acc = float3(f16tof32(u0.x), f16tof32(u0.x >> 16u), f16tof32(u0.y)) * b.b0;
+    acc = mad(float3(f16tof32(u0.y >> 16u), f16tof32(u0.w >> 16u), f16tof32(u1.y >> 16u)), b.b1, acc);
+    acc = mad(float3(f16tof32(u0.z), f16tof32(u0.z >> 16u), f16tof32(u0.w)), b.b2, acc);
+    acc = mad(float3(f16tof32(u1.x), f16tof32(u1.x >> 16u), f16tof32(u1.y)), b.b3, acc);
+    acc = mad(float3(f16tof32(u1.z), f16tof32(u1.z >> 16u), f16tof32(u1.w)), b.b4, acc);
+
     uint4 u2 = shBuf.Load4(raw_off(shBase, elemOff + 32u));
+    acc = mad(float3(f16tof32(u2.x), f16tof32(u2.x >> 16u), f16tof32(u2.y)), b.b5, acc);
+    acc = mad(float3(f16tof32(u2.z), f16tof32(u2.z >> 16u), f16tof32(u2.w)), b.b6, acc);
+    acc = mad(float3(f16tof32(u1.w >> 16u), f16tof32(u2.y >> 16u), f16tof32(u2.w >> 16u)), b.b7, acc);
+
     uint2 u3 = shBuf.Load2(raw_off(shBase, elemOff + 48u));
-
-    float3 r0 = float3(f16tof32(u0.x),        f16tof32(u0.x >> 16u), f16tof32(u0.y));
-    float3 r1 = float3(f16tof32(u0.y >> 16u), f16tof32(u0.w >> 16u), f16tof32(u1.y >> 16u));
-    float3 r2 = float3(f16tof32(u0.z),        f16tof32(u0.z >> 16u), f16tof32(u0.w));
-    float3 r3 = float3(f16tof32(u1.x),        f16tof32(u1.x >> 16u), f16tof32(u1.y));
-    float3 r4 = float3(f16tof32(u1.z),        f16tof32(u1.z >> 16u), f16tof32(u1.w));
-    float3 r5 = float3(f16tof32(u2.x),        f16tof32(u2.x >> 16u), f16tof32(u2.y));
-    float3 r6 = float3(f16tof32(u2.z),        f16tof32(u2.z >> 16u), f16tof32(u2.w));
-    float3 r7 = float3(f16tof32(u1.w >> 16u), f16tof32(u2.y >> 16u), f16tof32(u2.w >> 16u));
-    float3 r8 = float3(f16tof32(u3.x),        f16tof32(u3.x >> 16u), f16tof32(u3.y));
-
-    float3 acc = r0 * b.b0;
-    acc = mad(r1, b.b1, acc);
-    acc = mad(r2, b.b2, acc);
-    acc = mad(r3, b.b3, acc);
-    acc = mad(r4, b.b4, acc);
-    acc = mad(r5, b.b5, acc);
-    acc = mad(r6, b.b6, acc);
-    acc = mad(r7, b.b7, acc);
-    acc = mad(r8, b.b8, acc);
+    acc = mad(float3(f16tof32(u3.x), f16tof32(u3.x >> 16u), f16tof32(u3.y)), b.b8, acc);
     return max(0.0f, acc);
 }
 
@@ -217,7 +209,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 
     // 1. Load main CBV, full-res viewport dimensions, and resolve tile list 1 pixel coordinate.
     const uint camBias = srv_bias(0u);
-    float4 cam68 = asfloat(camBuf.Load4(camBias + 68u));
+    float4 cam68 = WaveReadLaneFirst(asfloat(camBuf.Load4(camBias + 68u)));
 
     uint4 cbMain496 = cbMain_d[31];
     const int   maxLayers        = asint(cbMain496.y);
@@ -248,17 +240,17 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     const uint frameIndex = cbMain32zw.x;
     const uint packFlag   = cbMain32zw.y;
 
-    // 2. Depth == 0 or optional 16x16 tile skip mask -> unified early clear.
-    float depth = depthTex.Load(int3(pix, 0)).x;
-
-    bool doClear = (depth == 0.0f);
-    if (!doClear)
+    // 2. Optional 16x16 tile skip mask or depth == 0 -> unified early clear.
+    bool doClear = false;
+    uint2 tileEnable = cbTile_d[157].zw; // +2512 .zw
+    if ((tileEnable.x != 0u) & (tileEnable.y != 0u))
     {
-        uint2 tileEnable = cbTile_d[157].zw; // +2512 .zw
-        if ((tileEnable.x != 0u) & (tileEnable.y != 0u))
-        {
-            doClear = (asuint(tileMaskTex.Load(int3(pix >> 4u, 0)).x) != 0u);
-        }
+        doClear = (asuint(tileMaskTex.Load(int3(pix >> 4u, 0)).x) != 0u);
+    }
+    float depth = doClear ? 0.0f : depthTex.Load(int3(pix, 0)).x;
+    if (depth == 0.0f)
+    {
+        doClear = true;
     }
 
     if (doClear)
@@ -279,9 +271,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     // 3. Reconstruct camera ray, full-res depth, world position, and G-buffer flags.
     const float2 uv = saturate((float2(pix) + 0.5f) * screenParams.zw);
 
-    float4 cam8  = asfloat(camBuf.Load4(camBias + 8u));
-    float4 cam24 = asfloat(camBuf.Load4(camBias + 24u));
-    float3 cam40 = asfloat(camBuf.Load3(camBias + 40u));
+    float4 cam8  = WaveReadLaneFirst(asfloat(camBuf.Load4(camBias + 8u)));
+    float4 cam24 = WaveReadLaneFirst(asfloat(camBuf.Load4(camBias + 24u)));
+    float3 cam40 = WaveReadLaneFirst(asfloat(camBuf.Load3(camBias + 40u)));
 
     float2 fullPixF = cam68.xy * uv;
     uint2  fullPix  = uint2(fullPixF);
@@ -294,7 +286,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     bool useAltDepth = (cbMain_d[20].y & 1u) != 0u;
     float fullDepth = useAltDepth
         ? abs(altDepthTex.Load(int3(fullPix, 0)).x)
-        : depthTex.Load(int3(fullPix, 0)).x;
+        : (all(fullPix == pix) ? depth : depthTex.Load(int3(fullPix, 0)).x);
 
     float linearZ    = cam8.x / ((cam8.y + 1.0f) - fullDepth);
     float invLinearZ = 1.0f / linearZ;
@@ -378,18 +370,18 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     float  roughLin = (float)(((uint)(255.0f * normRough.w)) & 127u) * 0.00787401572f;
     float  roughSq  = max(0.00100000005f, roughLin * roughLin);
 
-    float  hfMinZ = asfloat(envBuf.Load(envBias + 1744u));
-    float3 hfP0   = asfloat(envBuf.Load3(envBias + 1756u)); // maxZ, scaleX, scaleY
-    float2 hfBias = asfloat(envBuf.Load2(envBias + 1772u));
+    float  hfMinZ = WaveReadLaneFirst(asfloat(envBuf.Load(envBias + 1744u)));
+    float3 hfP0   = WaveReadLaneFirst(asfloat(envBuf.Load3(envBias + 1756u))); // maxZ, scaleX, scaleY
+    float2 hfBias = WaveReadLaneFirst(asfloat(envBuf.Load2(envBias + 1772u)));
 
-    uint3 gridMeta = giBuf.Load3(giBias + 1796u); // gridW, gridH, cellSize
+    uint3 gridMeta = WaveReadLaneFirst(giBuf.Load3(giBias + 1796u)); // gridW, gridH, cellSize
     const uint  gridW     = gridMeta.x;
     const uint  gridH     = gridMeta.y;
     const float cellSizeF = (float)gridMeta.z;
 
-    float4 gi1944 = asfloat(giBuf.Load4(giBias + 1944u)); // fogSlope, fogBias, hfFadeRange, hfStrength
-    float4 gi1960 = asfloat(giBuf.Load4(giBias + 1960u)); // tintA.rgb, tintB.r
-    float4 gi1976 = asfloat(giBuf.Load4(giBias + 1976u)); // tintB.g, tintB.b, unused, hfHeightBias
+    float4 gi1944 = WaveReadLaneFirst(asfloat(giBuf.Load4(giBias + 1944u))); // fogSlope, fogBias, hfFadeRange, hfStrength
+    float4 gi1960 = WaveReadLaneFirst(asfloat(giBuf.Load4(giBias + 1960u))); // tintA.rgb, tintB.r
+    float4 gi1976 = WaveReadLaneFirst(asfloat(giBuf.Load4(giBias + 1976u))); // tintB.g, tintB.b, unused, hfHeightBias
 
     float2 hfUV = mad(hfP0.yz, worldPos.xy, hfBias);
     float hfTex0 = hfTexA.SampleLevel(s0, hfUV, 0.0f).x;
@@ -416,9 +408,11 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         mad(cam68.z + cam68.z, (float)jitPix.x + 0.5f, -1.0f),
         mad(-(cam68.w + cam68.w), (float)jitPix.y + 0.5f, 1.0f));
     float3 jitRay   = reconstruct_ray(jitNdc, cam8, cam24, cam40);
-    float  jitDepth = useAltDepth
-        ? abs(altDepthTex.Load(int3(jitPix, 0)).x)
-        : depthTex.Load(int3(jitPix, 0)).x;
+    float  jitDepth = all(jitPix == fullPix)
+        ? fullDepth
+        : (useAltDepth
+            ? abs(altDepthTex.Load(int3(jitPix, 0)).x)
+            : depthTex.Load(int3(jitPix, 0)).x);
     float  jitZ     = cam8.x / ((cam8.y + 1.0f) - jitDepth);
     float3 jitPos   = jitRay * jitZ;
 
@@ -627,7 +621,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         }
     }
 
-    float2 expCur = asfloat(expBuf.Load2(srv_bias(3u)));
+    float2 expCur = WaveReadLaneFirst(asfloat(expBuf.Load2(srv_bias(3u))));
 
     float3 diffIrr;
     if (shWSum > 0.0f)
@@ -689,17 +683,17 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         saturate(mad(linearZ, cbMain416.z, cbMain416.w)),
         cbMain464z);
 
-    float3 ambientTint = asfloat(giBuf.Load3(giBias + 2016u));
+    float3 ambientTint = WaveReadLaneFirst(asfloat(giBuf.Load3(giBias + 2016u)));
     diffIrr = mad(ambientTint, distFade * foliageMask, diffIrr);
 
-    float skyWeight = asfloat(giBuf.Load(giBias + 1860u));
+    float skyWeight = WaveReadLaneFirst(asfloat(giBuf.Load(giBias + 1860u)));
     if (skyWeight > 0.0f)
     {
         float2 cbMain432  = asfloat(cbMain_d[27].xy);
-        float  skyExp     = asfloat(giBuf.Load(giBias + 1868u));
+        float  skyExp     = WaveReadLaneFirst(asfloat(giBuf.Load(giBias + 1868u)));
         float  skyLodMax  = asfloat(cbTile_d[138].w); // +2208 .w
         float4 skyUVXform = asfloat(cbTile_d[139]);
-        float3 envSkyTint = asfloat(envBuf.Load3(envBias + 1276u));
+        float3 envSkyTint = WaveReadLaneFirst(asfloat(envBuf.Load3(envBias + 1276u)));
 
         float hTerm  = exp2(skyExp * log2(saturate(mad(worldPos.z, cbMain432.x, cbMain432.y))));
         float skyLod = skyLodMax * saturate(1.0f - hTerm);
@@ -768,7 +762,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 
     if (doSpec1 | doSpec2)
     {
-        float2 invAtlasSize = asfloat(giBuf.Load2(giBias + 1812u));
+        float2 invAtlasSize = WaveReadLaneFirst(asfloat(giBuf.Load2(giBias + 1812u)));
         float  mipScale     = asfloat(cbMain_d[16].y); // +256 .y
         float3 pN           = decode_norm8x3(selProbeRaw.z);
 
@@ -828,13 +822,16 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 
             float res0 = (float)(8u >> ((uint)mip0 & 31u));
             float2 uv0 = mad(8.0f * clamp(octUV * res0, 0.5f, res0 - 0.5f), 1.0f / res0, tileXY) * invAtlasSize;
-            float3 s0rgb = probeAtlasTex.SampleLevel(s0, uv0, mip0).xyz;
+            float3 specRGB = probeAtlasTex.SampleLevel(s0, uv0, mip0).xyz;
 
-            float res1 = (float)(8u >> ((uint)mip1 & 31u));
-            float2 uv1 = mad(8.0f * clamp(octUV * res1, 0.5f, res1 - 0.5f), 1.0f / res1, tileXY) * invAtlasSize;
-            float3 s1rgb = probeAtlasTex.SampleLevel(s0, uv1, mip1).xyz;
-
-            float3 specRGB = lerp(s0rgb, s1rgb, mipFrac);
+            [branch]
+            if (mipFrac > 0.0f)
+            {
+                float res1 = (float)(8u >> ((uint)mip1 & 31u));
+                float2 uv1 = mad(8.0f * clamp(octUV * res1, 0.5f, res1 - 0.5f), 1.0f / res1, tileXY) * invAtlasSize;
+                float3 s1rgb = probeAtlasTex.SampleLevel(s0, uv1, mip1).xyz;
+                specRGB = lerp(specRGB, s1rgb, mipFrac);
+            }
             if (sp == 0u)
             {
                 float x   = min(10.0f, 0.0199999996f * linearZ);

@@ -1631,11 +1631,24 @@ impl HostHeap {
     /// nor has any memory before the card buffer is made, when the heap is
     /// not fed, or when the slot is not the one shaders know.
     pub(crate) fn heap_view(&self, address: u64, size: u32) -> Option<u32> {
+        let at = self.heap_offset(address, size)?;
+        at.is_multiple_of(16).then(|| (at / 16) as u32)
+    }
+
+    /// [`Self::heap_view`] of a raw SRV buffer view's bytes on any 4 bytes (#6847):
+    /// encodes 16-byte units in bits 0..27 and 4-byte steps in `BYTES_PLACE` (bits 28..29).
+    pub(crate) fn heap_bytes(&self, address: u64, size: u32) -> Option<u32> {
+        let at = self.heap_offset(address, size)?;
+        let place = larp_shader::emit::BYTES_PLACE;
+        at.is_multiple_of(4)
+            .then(|| (at / 16) as u32 | ((at % 16 / 4) as u32) << place.trailing_zeros())
+    }
+
+    fn heap_offset(&self, address: u64, size: u32) -> Option<u64> {
         use std::sync::atomic::Ordering::{Acquire, Release};
         let (range, tried) = &self.heap_view;
         let within = |start: u64, end: u64| {
-            (address >= start && address + u64::from(size) <= end && (address - start).is_multiple_of(16))
-                .then(|| ((address - start) / 16) as u32)
+            (address >= start && address + u64::from(size) <= end).then(|| address - start)
         };
         // (The end is stored last: with it, the start is there.)
         let end = range[1].load(Acquire);

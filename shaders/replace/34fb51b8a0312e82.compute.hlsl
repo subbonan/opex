@@ -174,16 +174,16 @@ void main(uint3 dtid : SV_DispatchThreadID)
     const uint camBias = srv_bias(0u);
 
     // 2. Depth == 0 or optional 16x16 tile skip mask -> unified early clear.
-    float depth = depthTex.Load(int3(pix, 0)).x;
-    bool doClear = (depth == 0.0f);
-    if (!doClear)
+    // Every [numthreads(8, 4, 1)] wave lies strictly inside one 16x16 tile, so
+    // `pix >> 4u` is wave-uniform (32 loads -> 1 scalar load).
+    bool tileSkip = false;
+    uint2 tileEnable = cbTile_d[157].zw; // +2512 .zw
+    if ((tileEnable.x != 0u) & (tileEnable.y != 0u))
     {
-        uint2 tileEnable = cbTile_d[157].zw; // +2512 .zw
-        if ((tileEnable.x != 0u) & (tileEnable.y != 0u))
-        {
-            doClear = (asuint(tileMaskTex.Load(int3(pix >> 4u, 0)).x) != 0u);
-        }
+        tileSkip = (WaveReadLaneFirst(asuint(tileMaskTex.Load(int3(pix >> 4u, 0)).x)) != 0u);
     }
+    float depth = tileSkip ? 0.0f : depthTex.Load(int3(pix, 0)).x;
+    bool doClear = tileSkip | (depth == 0.0f);
 
     if (doClear)
     {
@@ -216,7 +216,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
     const float2 uv = saturate((pixF + 0.5f) * screenParams.zw);
 
     // 4. Load current G-buffer, exposure, camera basis, and motion vector.
-    float2 expCur = asfloat(expBuf.Load2(srv_bias(1u)));
+    float2 expCur = WaveReadLaneFirst(asfloat(expBuf.Load2(srv_bias(1u))));
 
     float3 normRGB   = gbufNormTex.Load(int3(pix, 0)).xyz;
     uint   roughWord = asuint(gbufRoughTex.Load(int3(pix, 0)).x);
@@ -224,10 +224,10 @@ void main(uint3 dtid : SV_DispatchThreadID)
     float3 curDiff   = curDiffTex.Load(int3(pix, 0)).xyz * expCur.x;
     float2 mv        = mvTex.SampleLevel(s0, uv, 0.0f).xy;
 
-    float4 cam8    = asfloat(camBuf.Load4(camBias + 8u));
-    float4 cam24   = asfloat(camBuf.Load4(camBias + 24u));
-    float3 cam40   = asfloat(camBuf.Load3(camBias + 40u));
-    float2 mvScale = asfloat(camBuf.Load2(camBias + 76u));
+    float4 cam8    = WaveReadLaneFirst(asfloat(camBuf.Load4(camBias + 8u)));
+    float4 cam24   = WaveReadLaneFirst(asfloat(camBuf.Load4(camBias + 24u)));
+    float3 cam40   = WaveReadLaneFirst(asfloat(camBuf.Load3(camBias + 40u)));
+    float2 mvScale = WaveReadLaneFirst(asfloat(camBuf.Load2(camBias + 76u)));
 
     // Decode 24-bit packed 12+12 octahedral normal.
     uint3 n8 = uint3(255.0f * normRGB);
@@ -367,7 +367,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
             float reprojConf = dot(reprojW, depthPenalty) * accNormalConf;
 
             // Load previous exposure, previous diffuse history, and half-res bilateral AO.
-            prevExp = asfloat(prevExpBuf.Load(srv_bias(2u)));
+            prevExp = WaveReadLaneFirst(asfloat(prevExpBuf.Load(srv_bias(2u))));
 
             float4 gDiffR = prevDiffTex.GatherRed(s1, gatherUV);
             float4 gDiffG = prevDiffTex.GatherGreen(s1, gatherUV);
@@ -463,7 +463,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
     float viewAlign = 0.0f;
     if (hasSpec | (hasTrans & (blendFactor > 0.0f)))
     {
-        tonemapScale = asfloat(cbTonemap_d[9].x) * expLutTex.Load(int3(0, 0, 0)).x;
+        tonemapScale = asfloat(cbTonemap_d[9].x) * WaveReadLaneFirst(expLutTex.Load(int3(0, 0, 0)).x);
 
         if (blendFactor > 0.0f)
         {

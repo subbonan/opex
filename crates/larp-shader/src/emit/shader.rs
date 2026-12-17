@@ -123,10 +123,16 @@ pub const CONSTANTS_IN_HEAP: u32 = 1 << 31;
 /// that says its bytes lie in title memory the card reads in place, in the
 /// form of [`CONSTANTS_IN_HEAP`]: the view's first byte is at the offset in
 /// the dword's low 28 bits, in units of 16 bytes, of the raw view at heap
-/// slot [`heap_view_slot`]. The view has no end there: a read past its
-/// bytes reads what lies after them in the title's memory. At no entry of
+/// slot [`heap_view_slot`], and [`BYTES_PLACE`] steps of 4 bytes into that
+/// unit. The view has no end there: a read past its bytes reads what lies
+/// after them in the title's memory. At no entry of
 /// [`super::HostShader::slot_views`].
 pub const BYTES_IN_HEAP: u32 = CONSTANTS_IN_HEAP;
+
+/// The bits of a [`BYTES_IN_HEAP`] dword that say how many steps of 4 bytes
+/// into its first 16-byte unit the view's bytes begin (#6846/#6847). Clear in
+/// a [`CONSTANTS_IN_HEAP`] dword: constants begin on 16 bytes.
+pub const BYTES_PLACE: u32 = 0x3000_0000;
 
 /// The most bytes the view at [`heap_view_slot`] may show: a list's dword
 /// names an offset in 28 bits of 16 bytes ([`CONSTANTS_IN_HEAP`]), and the
@@ -300,6 +306,8 @@ pub(crate) mod flags {
     pub const UAVS_64: u64 = 1 << 15;
     pub const WAVE_OPS: u64 = 1 << 19;
     pub const BARYCENTRICS: u64 = 1 << 22;
+    pub const LOW_PRECISION_PRESENT: u64 = 1 << 5;
+    pub const NATIVE_LOW_PRECISION: u64 = 1 << 23;
     pub const INT64: u64 = 1 << 20;
     pub const ATOMIC_TYPED64: u64 = 1 << 27;
     pub const ATOMIC_HEAP64: u64 = 1 << 32;
@@ -1013,6 +1021,12 @@ impl Shader {
         self.op(block, "discard", Attr::NoUnwind, self.t.void, 82, &[kill]);
     }
 
+    /// A native DXIL half, declaring support in the container metadata.
+    pub fn half(&mut self) -> Ty {
+        self.flags |= flags::NATIVE_LOW_PRECISION | flags::LOW_PRECISION_PRESENT;
+        self.m.half()
+    }
+
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
@@ -1063,6 +1077,7 @@ impl Shader {
                 (flags::ROVS, used.rovs),
                 (flags::WAVE_OPS, used.wave_ops),
                 (flags::INT64, used.int64),
+                (flags::NATIVE_LOW_PRECISION | flags::LOW_PRECISION_PRESENT, used.native_low_precision),
                 (flags::TYPED_UAV_LOADS, used.typed_uav_loads),
                 (flags::RESOURCE_HEAP, used.heap_views),
                 (flags::SAMPLER_HEAP, used.heap_samplers),
@@ -1562,6 +1577,9 @@ impl Shader {
         }
         if self.flags & flags::INT64 != 0 {
             features |= 0x8000;
+        }
+        if self.flags & flags::NATIVE_LOW_PRECISION != 0 {
+            features |= 0x4_0000;
         }
         if self.flags & flags::BARYCENTRICS != 0 {
             features |= 0x2_0000;

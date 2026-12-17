@@ -905,6 +905,16 @@ mod tests {
     }
 
     #[test]
+    fn native_half_changes_shader_and_pipeline_identity() {
+        let mut settings = larp_shader::emit::effective_settings();
+        let pipeline = translation_settings_for(&settings);
+        let shader = larp_shader::emit::settings_hash(&settings);
+        settings.facts.native_fp16 ^= true;
+        assert_ne!(pipeline, translation_settings_for(&settings));
+        assert_ne!(shader, larp_shader::emit::settings_hash(&settings));
+    }
+
+    #[test]
     fn a_host_float_mode_changes_the_translation_identity() {
         let settings = larp_shader::emit::effective_settings();
         let with_bits = |bits| {

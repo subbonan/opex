@@ -55,6 +55,7 @@ pub struct TranslatorFacts {
     pub uniform_first_lane: bool,
     pub kill_exclusions: &'static [u64],
     pub promoted_cbv_shift: bool,
+    pub native_fp16: bool,
 }
 static FACTS: RwLock<TranslatorFacts> = RwLock::new(TranslatorFacts {
     wine: false,
@@ -63,6 +64,7 @@ static FACTS: RwLock<TranslatorFacts> = RwLock::new(TranslatorFacts {
     uniform_first_lane: false,
     kill_exclusions: &[],
     promoted_cbv_shift: false,
+    native_fp16: false,
 });
 static SETTINGS_GEN: AtomicU64 = AtomicU64::new(0);
 pub(super) fn settings_changed() {
@@ -200,6 +202,7 @@ impl EffectiveSettings {
             uniform_first_lane,
             kill_exclusions,
             promoted_cbv_shift,
+            native_fp16,
         } = facts;
         let mut out = 1u32.to_le_bytes().to_vec();
         out.push(u8::from(*diagnostics));
@@ -217,6 +220,7 @@ impl EffectiveSettings {
             out.extend(id.to_le_bytes())
         }
         out.push(u8::from(*promoted_cbv_shift));
+        out.push(u8::from(*native_fp16));
         out.extend(loop_limit.to_le_bytes());
         out.push(u8::from(*loop_report));
         out.extend(shader_opt.to_le_bytes());

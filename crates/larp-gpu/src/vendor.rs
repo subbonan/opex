@@ -73,6 +73,7 @@ pub(crate) struct TranslatorPolicy {
     pub uniform_first_lane: bool,
     pub kill_exclusions: &'static [u64],
     pub promoted_cbv_shift: bool,
+    pub native_fp16: bool,
 }
 
 impl TranslatorPolicy {
@@ -99,6 +100,7 @@ impl TranslatorPolicy {
             } else {
                 &[]
             },
+            native_fp16: false,
             promoted_cbv_shift: read("LARP_PROMOTED_CBV_SHIFT")
                 .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")),
         }
@@ -369,6 +371,7 @@ fn publish_translator_facts(policy: &HostPolicy, wave: Option<u32>, null_slot: O
         uniform_first_lane,
         kill_exclusions,
         promoted_cbv_shift,
+        native_fp16,
     } = policy.translator;
     emit::set_translator_facts(emit::TranslatorFacts {
         wine,
@@ -377,6 +380,7 @@ fn publish_translator_facts(policy: &HostPolicy, wave: Option<u32>, null_slot: O
         uniform_first_lane,
         kill_exclusions,
         promoted_cbv_shift,
+        native_fp16,
     });
     if let Some(slot) = null_slot {
         crate::descriptor::translate_as_host(slot);
@@ -393,13 +397,20 @@ pub fn stand_in_for(profile: TranslationProfile) -> Result<(), &'static str> {
         .set(profile)
         .map_err(|_| "a translation fixture is already active")?;
     let f = profile.fixture();
-    let policy = HostPolicy::detect(
+    let mut policy = HostPolicy::detect(
         Vendor::from(f.vendor_id),
         f.device_id,
         "",
         f.wine,
         || None,
         |k| std::env::var(k),
+    );
+    // The device-free profiles represent RTX and RDNA 2+ hardware.
+    // WARP never uses these fixtures.
+    policy.translator.native_fp16 = resolve_fp16(
+        true,
+        profile == TranslationProfile::Nvidia,
+        std::env::var("LARP_FP16_FULL").ok().as_deref(),
     );
     publish_translator_facts(&policy, Some(f.max_wave), Some(f.null_slot));
     Ok(())
@@ -414,12 +425,30 @@ pub(crate) fn policy() -> &'static HostPolicy {
     HOST.get().unwrap_or_else(|| &UNSELECTED)
 }
 
+fn resolve_fp16(supported: bool, rtx: bool, setting: Option<&str>) -> bool {
+    supported && match setting.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("0" | "off" | "false" | "no") => false,
+        Some("1" | "on" | "true" | "yes") => true,
+        _ => rtx,
+    }
+}
+
+#[test]
+fn native_half_requires_device_support() {
+    assert!(!resolve_fp16(false, true, Some("1")));
+    assert!(resolve_fp16(true, true, None));
+    assert!(!resolve_fp16(true, true, Some("0")));
+    assert!(!resolve_fp16(true, false, None));
+    assert!(resolve_fp16(true, false, Some("1")));
+}
+
 /// Before any worker, heap probe or cache key (vodka-rdna 830c64b, 48f5910).
 pub(crate) fn init(
     vendor_id: u32,
     device_id: u32,
     name: &str,
     wave: Option<u32>,
+    native_16bit: bool,
     umd: impl FnOnce() -> Option<u64>,
 ) -> &'static HostPolicy {
     let _guard = PUBLICATION.lock().unwrap();
@@ -429,6 +458,12 @@ pub(crate) fn init(
         let mut policy = HostPolicy::detect(vendor, device_id, name, crate::host::on_wine(), umd, |key| {
             std::env::var(key)
         });
+        policy.translator.native_fp16 = resolve_fp16(
+            native_16bit,
+            vendor == Vendor::Nvidia && policy.translation_supported,
+            std::env::var("LARP_FP16_FULL").ok().as_deref(),
+        );
+        tracing::info!(native_16bit, enabled = policy.translator.native_fp16, "native half lowering");
         publish_translator_facts(&policy, wave, None);
         policy.bvh_fences = emit::bvh_fences_enabled();
         policy.log();
@@ -824,9 +859,9 @@ mod tests {
             [(AMD, 0x73df), (AMD, 0x7550), (NVIDIA, 0x2684), (0x8086, 0x7550)][index.parse::<usize>().unwrap()];
         assert_eq!(policy().vendor, Vendor::Other(0));
         assert!(!policy().journal_startup_psos);
-        let selected = init(vendor, device, "", Some(32), || None);
+        let selected = init(vendor, device, "", Some(32), false, || None);
         assert!(std::ptr::eq(selected, policy()));
-        assert!(std::ptr::eq(selected, init(0, 0, "", Some(64), || panic!())));
+        assert!(std::ptr::eq(selected, init(0, 0, "", Some(64), false, || panic!())));
         assert_eq!(selected.vendor, Vendor::from(vendor));
         assert_eq!(selected.journal_startup_psos, vendor == AMD && crate::host::on_wine());
         assert_eq!(emit::host_nvidia(), vendor == NVIDIA);
@@ -897,13 +932,16 @@ mod tests {
             assert_eq!(simulated.max_wave, fixture.max_wave);
             assert_eq!(simulated.rdna2, profile == TranslationProfile::AmdRdna2);
             assert_eq!(simulated.rx9000, profile == TranslationProfile::AmdRdna4);
-            let defaults = HostPolicy::defaults(
+            assert_eq!(simulated.facts.native_fp16, profile == Nvidia);
+            let mut defaults = HostPolicy::defaults(
                 Vendor::from(fixture.vendor_id),
                 fixture.device_id,
-                "",
+                if profile == Nvidia { "GeForce RTX" } else { "" },
                 fixture.wine,
                 || None,
             );
+            defaults.translator.native_fp16 =
+                resolve_fp16(true, defaults.vendor == Vendor::Nvidia && defaults.translation_supported, None);
             publish_translator_facts(&defaults, Some(0), Some(2_097_151));
             let alternate = emit::effective_settings();
             assert_eq!((alternate.view_title, alternate.max_wave), (1_703_934, 0));
